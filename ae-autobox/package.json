@@ -1,6 +1,6 @@
 {
   "name": "ae-autobox",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "AutoBox \u2014 auto-sizing background boxes for After Effects that animate to fit their layers and work as their track matte",
   "scripts": {

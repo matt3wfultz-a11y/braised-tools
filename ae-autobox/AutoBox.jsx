@@ -469,13 +469,14 @@
         '  return runs;',
         '}',
         // Switched on at a: borrow a move that's under way or starts within Morph
-        // Time (its curve, measured where it ends); otherwise morph over Morph Time
-        // to where it is (or lands, if it jumps right then).
+        // Time (its curve, measured where it ends; a fade finds the box there);
+        // otherwise morph over Morph Time to where it is (or lands, if it jumps
+        // right then).
         'function ab_switchOn(m, mv, a, b) {',
         '  var mt = ab_mt(a), T = a, i;',
         '  for (i = 0; i < mv.length; i++) {',
         '    var v = mv[i];',
-        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d && ab_moved(m, v)) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
+        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
         '  }',
         '  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF) T = Math.max(T, mv[i].e);',
         '  return ab_ev(m, 0, a, null, T);',
