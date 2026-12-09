@@ -45,6 +45,12 @@ function runExpression(code, thisLayer, thisComp, thisProperty, time, value) {
 // An expression-side property or group: call it with a name, match name or
 // 1-based index to reach a child; .value reads it at the evaluation time.
 function exprProp(state, t) {
+  // Like After Effects, a Layer control's value is the layer it points at.
+  if (state.layerRef) {
+    const ref = state.ref;
+    if (!ref || !ref.comp._layers.includes(ref)) throw new Error('The Layer control is set to None');
+    return exprLayer(ref, t);
+  }
   const f = (key) => {
     const c = typeof key === 'number' ? state.children[key - 1] : state.children.find((ch) => ch.name === key || ch.matchName === key);
     if (!c) throw new Error(`Property "${key}" is missing in ${state.name}`);
@@ -86,6 +92,10 @@ function evaluate(state, t, base) {
     const layer = state.layer;
     const exprValue = state.exprDims && Array.isArray(base) ? base.slice(0, state.exprDims) : base;
     let out = runExpression(state.expression, exprLayer(layer, t), new ExprComp(layer.comp, t), exprProp(state, t), t, exprValue);
+    if (state.textDoc) {
+      state.expressionError = '';
+      return String(out);
+    }
     if (typeof out === 'boolean') out = out ? 1 : 0;
     if (Array.isArray(out)) {
       out = Array.from(out);
@@ -112,6 +122,8 @@ class ExprComp {
     this._t = t;
   }
   get numLayers() { return this._c._layers.length; }
+  get width() { return this._c.width; }
+  get height() { return this._c.height; }
   get frameDuration() { return this._c.frameDuration; }
   get duration() { return this._c.duration; }
   layer(key) {
@@ -381,6 +393,13 @@ class Prop {
   valueAtTime(t, pre) {
     const s = this._c();
     if (s.noValue) throw new Error(`${s.name} has no value scripts can read`);
+    // A Layer control: the index of the layer it points at (0: None).
+    if (s.layerRef) return s.ref && s.ref.comp._layers.includes(s.ref) ? s.ref.index : 0;
+    // Source Text: a TextDocument; its expression returns text.
+    if (s.textDoc) {
+      const text = pre || !s.expression || !s.expressionEnabled ? s.layer.sourceText : evaluate(s, t, s.layer.sourceText);
+      return { text: String(text) };
+    }
     const base = staticAt(s, t);
     if (pre || !s.expression || !s.expressionEnabled) return base;
     return evaluate(s, t, base);
@@ -399,6 +418,10 @@ class Prop {
   }
   setValue(v) {
     const s = editable(this._c());
+    if (s.layerRef) {
+      s.ref = v >= 1 ? s.layer.comp._layers[v - 1] || null : null;
+      return;
+    }
     if (s.keys.length) throw new Error(`Can't setValue on keyframed ${s.name}`);
     s.value = this._check(v);
   }
@@ -469,6 +492,7 @@ function effect(name, matchName, ctlName, value, extra) {
 const FACTORIES = {
   'ADBE Slider Control': effect('Slider Control', 'ADBE Slider Control', 'Slider', 0),
   'ADBE Checkbox Control': effect('Checkbox Control', 'ADBE Checkbox Control', 'Checkbox', 0, { holdOnly: true }),
+  'ADBE Layer Control': effect('Layer Control', 'ADBE Layer Control', 'Layer', 0, { layerRef: true, ref: null }),
   'ADBE Color Control': effect('Color Control', 'ADBE Color Control', 'Color', [1, 0, 0, 1]),
   'ADBE Point Control': effect('Point Control', 'ADBE Point Control', 'Point', [0, 0]),
   'ADBE Angle Control': effect('Angle Control', 'ADBE Angle Control', 'Angle', 0),
@@ -675,6 +699,11 @@ class Layer {
   }
   remove() {
     editable(this.root);
+    const clearRefs = (st) => {
+      if (st.layerRef && st.ref === this) st.ref = null;
+      st.children.forEach(clearRefs);
+    };
+    this.comp._layers.forEach((l) => clearRefs(l.root));
     this.comp._layers.forEach((l) => {
       if (l._parent === this) l._setParent(null);
       if (l._matte === this) l._matte = null;
@@ -757,7 +786,8 @@ class TextLayer extends AVLayer {
     this.sourceText = o.text !== undefined ? o.text : (o.name || '');
     // Times of Source Text keyframes (pair with a rect function of time).
     this.textKeys = o.textKeys || [];
-    this.textState = this.root.add(group('Text', 'ADBE Text Properties', [group('Animators', 'ADBE Text Animators')]));
+    this.textState = this.root.add(group('Text', 'ADBE Text Properties', [group('Animators', 'ADBE Text Animators'),
+      prop('Source Text', 'ADBE Text Document', '', { textDoc: true })]));
   }
   // Test helper: a text animator with one Range Selector; returns the
   // selector's Start / End / Offset states. o.opacity: the animator sets

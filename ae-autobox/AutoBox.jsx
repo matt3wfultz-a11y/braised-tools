@@ -2,10 +2,12 @@
  * AutoBox.jsx — Braised Tools
  *
  * Auto-sizing background boxes for Adobe After Effects 2020 (17.0.1) or newer.
- * The box wraps the layers parented to it with padding and rounded corners,
- * and animates to fit the layers coming in, borrowing their keyframe curves,
- * so it can be their track matte. Works with both the JavaScript and the
- * Legacy ExtendScript expression engines.
+ * A box wraps the layers on its list with padding and rounded corners. Each
+ * layer has an In Box switch you can keyframe; when one flips, the box morphs
+ * to fit the layers that are in, borrowing their keyframe curves, and it
+ * fits each layer where it comes to rest, so it can be their track matte.
+ * Works with both the JavaScript and the Legacy ExtendScript expression
+ * engines.
  *
  * Install
  *   Install dist/AutoBox.zxp with ZXP Installer (Window > Extensions > AutoBox),
@@ -21,14 +23,18 @@
 
 (function AutoBoxPanel(thisObj) {
     var SCRIPT_NAME = "AutoBox";
-    var VERSION = "3.0.0";
+    var VERSION = "3.1.0";
     var SETTINGS_SECTION = "BraisedAutoBox";
     var RIG_GROUP = "AutoBox";
     var RECT_NAME = "Box Rect";
     var EXPR_TAG = "// AutoBox";
     var PAINT_TAG = EXPR_TAG + " paint";
-    // The per-layer override menu (an effect on a boxed layer).
+    // A layer's In Box switch: a checkbox on the layer. Keyframe it to say
+    // when the layer counts.
     var IN_BOX = "In Box";
+    // The box's list of layers: Layer controls named "Layer 1", "Layer 2"...
+    var LIST_MATCH = "ADBE Layer Control";
+    var LIST_NAME = "Layer ";
     // AutoBox 2.x drew the stroke on a layer of its own, with this group.
     var OLD_STROKE_GROUP = "AutoBox Stroke";
 
@@ -36,9 +42,6 @@
     var EASES = ["Linear", "Ease In", "Ease Out", "Ease In Out"];
     var GROW_FROM = ["Motion", "Box Anchor", "Snap"];
     var WHEN_EMPTY = ["Hold", "Collapse"];
-    // The In Box menu on a layer: Auto (AutoBox decides), In, Out, or Skip
-    // (doesn't count itself, but the layers parented to it do).
-    var IN_BOX_ITEMS = ["Auto", "In", "Out", "Skip"];
     var PAINT_TYPES = ["Solid", "Linear Gradient", "Radial Gradient"];
 
     // Effect Controls added to every box layer, in order. ENGINE reads them by
@@ -53,8 +56,7 @@
         { key: "minWidth", name: "Min Width", type: "slider" },
         { key: "minHeight", name: "Min Height", type: "slider" },
         { key: "anchor", name: "Box Anchor", type: "dropdown", items: ANCHORS },
-        { key: "ignoreHidden", name: "Ignore Hidden", type: "checkbox" },
-        { key: "smartAnimate", name: "Smart Animate", type: "checkbox" },
+        { key: "followAll", name: "Follow Every Frame", type: "checkbox" },
         { key: "growFrom", name: "Grow From", type: "dropdown", items: GROW_FROM },
         { key: "whenEmpty", name: "When Empty", type: "dropdown", items: WHEN_EMPTY },
         { key: "morphTime", name: "Morph Time", type: "slider" },
@@ -62,10 +64,12 @@
         { name: "Freeze", type: "checkbox", initial: 0 }
     ];
 
-    // Controls of AutoBox 1.x / 2.x that 3.0 doesn't use. Converting a box
+    // Controls of AutoBox 1.x / 2.x that 3.x doesn't use. Converting a box
     // reads its look from them, then removes them.
     var OLD_CONTROLS = ["Layout", "Gap", "Align", "Justify", "Corner Radius", "Fill Type", "Fill Color", "Fill Color 2",
         "Fill Angle", "Fill Opacity", "Stroke Width", "Stroke Type", "Stroke Color", "Stroke Color 2", "Stroke Angle", "Stroke Opacity"];
+    // Controls of AutoBox 3.0 that 3.1 doesn't use.
+    var V30_CONTROLS = ["Ignore Hidden", "Smart Animate"];
 
     var CONTROL_MATCH = {
         slider: "ADBE Slider Control",
@@ -85,8 +89,7 @@
         radius: 16,
         minWidth: 0,
         minHeight: 0,
-        ignoreHidden: 1,
-        smartAnimate: 1,
+        followAll: 0,
         growFrom: 1,
         whenEmpty: 1,
         morphTime: 0.4,
@@ -103,19 +106,25 @@
     };
 
     // ------------------------------------------------------------------
-    // Expression engine
+    // Expression engine (src/engine.js, written in here by
+    // scripts/build-engine.js)
     //
-    // A box's members are the layers parented to it (no layer names are
-    // involved, so editing text, renaming or duplicating layers is safe).
-    // Members never get expressions: their Position and everything else stay
-    // native. Only the box's rect reads them.
+    // A box's layers are the ones on its list: Layer controls in its Effect
+    // Controls, which follow a layer through renames, reordering and text
+    // edits. Parenting, visibility and opacity don't decide anything: each
+    // layer's In Box switch (a checkbox on the layer) and its in and out
+    // points do. Layers never get expressions; only the box's rect reads
+    // them.
     //
-    // Smart Animate: the box doesn't follow its layers frame by frame. Each
-    // layer's keyframes tell when it comes in, moves and leaves, and the box
-    // morphs to fit the layers that are in, measured where they settle, on
-    // the curve of the keyframes that brought them there. Layers leaving
-    // don't shrink it: it holds until the next layer comes in. So the box can
-    // be the track matte of the layers it holds.
+    // The box doesn't follow its layers frame by frame. It fits each layer
+    // that's in where it comes to rest, and morphs when a switch flips, on
+    // the curve of a move that starts there (else over Morph Time). A layer
+    // switched off keeps its space until another one switches on. So the box
+    // can be the track matte of the layers it holds.
+    //
+    // ANALYSIS (src/analysis.js) is Auto Keys: it reads the layers'
+    // animation to suggest when each switch should be on. Only a probe the
+    // panel runs uses it.
     //
     // Written in ES3 so it runs on the Legacy ExtendScript engine as well as
     // the JavaScript engine.
@@ -136,9 +145,8 @@
         'var AB_PL = AB_PAD + ab_ctl("Extra Left", 0);',
         'var AB_MINW = ab_ctl("Min Width", 0);',
         'var AB_MINH = ab_ctl("Min Height", 0);',
-        'var AB_SKIP = ab_ctl("Ignore Hidden", 1) > 0;',
         // Read where the box starts: switching it mid-shot would make the box jump.
-        'var AB_SMART = ab_ctlAt("Smart Animate", AB_IN, 1) > 0;',
+        'var AB_FOLLOW = ab_ctlAt("Follow Every Frame", AB_IN, 0) > 0;',
         'var AB_GROW = Math.round(ab_ctl("Grow From", 1));',
         'var AB_COLLAPSE = Math.round(ab_ctl("When Empty", 1)) == 2;',
         // Morph Time and Ease as they are when a morph starts.
@@ -154,152 +162,53 @@
         '  return f;',
         '}',
         // ---- members
+        // The box's layers are the ones its Layer controls point at (the list in its
+        // Effect Controls). Parenting, visibility and opacity don't decide anything:
+        // each layer's In Box switch (a checkbox on the layer) and its in and out
+        // points do.
         'function ab_isText(L) { try { return L.text.sourceText !== undefined; } catch (err) { return false; } }',
         // A live box (a released one keeps its shape but loses its controls).
         'function ab_isBox(L) { try { L.content("AutoBox"); L.effect("Padding"); return true; } catch (err) { return false; } }',
-        // An AutoBox 2 stroke layer: drawn by its own box, never content.
-        'function ab_isOldStroke(L) { try { L.content("AutoBox Stroke"); return true; } catch (err) { return false; } }',
-        // The In Box menu: 1 Auto, 2 In, 3 Out, 4 Skip (doesn't count, its layers do).
-        'function ab_ib(L) {',
+        'function ab_list() {',
+        '  var out = [], seen = {}, fx = AB_BOX("ADBE Effect Parade"), i, L;',
+        '  for (i = 1; i <= fx.numProperties; i++) {',
+        '    try {',
+        '      L = fx(i)("ADBE Layer Control-0001");',
+        '      if (!L || L.index == AB_BOX.index || seen[L.index]) continue;',
+        '    } catch (err) { continue; }',
+        '    seen[L.index] = true;',
+        '    out.push(L);',
+        '  }',
+        '  return out;',
+        '}',
+        // L and every layer above it.
+        'function ab_up(L) {',
+        '  var c = [L];',
+        '  for (var g = 0; g < 50 && c[c.length - 1].hasParent; g++) c.push(c[c.length - 1].parent);',
+        '  return c;',
+        '}',
+        // The In Box switch, or null (always on).
+        'function ab_switch(L) {',
         '  try { if (!L("ADBE Effect Parade").numProperties) return null; } catch (err) {}',
         '  try { return L.effect("In Box")(1); } catch (err2) { return null; }',
         '}',
-        'function ab_mode(ib, t) { return ib ? Math.round(ib.valueAtTime(t)) : 1; }',
-        'function ab_skips(L) {',
-        '  var ib = ab_ib(L);',
-        '  return !!ib && ib.numKeys == 0 && ab_mode(ib, AB_IN) == 4;',
-        '}',
-        // Set to Skip at any time: such a layer never decides when the layers
-        // parented to it are in (its moves count as theirs).
-        'function ab_skipsEver(L) {',
-        '  var ib = ab_ib(L), i;',
-        '  if (!ib) return false;',
-        '  if (!ib.numKeys) return ab_mode(ib, AB_IN) == 4;',
-        '  for (i = 1; i <= ib.numKeys; i++) if (Math.round(ib.key(i).value) == 4) return true;',
-        '  return false;',
-        '}',
-        // Text animators that hide what they select (Opacity or Scale near 0, at
-        // the start or at any of their keys): with these, how much of the text shows
-        // can be read off their Range Selectors and how much they hide.
-        'function ab_hiders(L) {',
-        '  var out = [], i, j, k;',
-        '  var low = function (P, scale) {',
-        '    var v = [P.valueAtTime(AB_IN)];',
-        '    for (k = 1; k <= P.numKeys; k++) v.push(P.key(k).value);',
-        '    for (k = 0; k < v.length; k++) {',
-        '      if (scale ? Math.abs(v[k][0]) < 1 || Math.abs(v[k][1]) < 1 : v[k] < 50) return true;',
-        '    }',
-        '    return false;',
-        '  };',
-        '  try {',
-        '    var A = L("ADBE Text Properties")("ADBE Text Animators");',
-        '    for (i = 1; i <= A.numProperties; i++) {',
-        '      var P = A(i)("ADBE Text Animator Properties"), op = null, sc = null;',
-        '      try { op = P("ADBE Text Opacity"); if (!low(op, false)) op = null; } catch (err) { op = null; }',
-        '      try { sc = P("ADBE Text Scale 3D"); if (!low(sc, true)) sc = null; } catch (err2) { sc = null; }',
-        '      if (!op && !sc) continue;',
-        // Range Selectors that add to the selection; any other Mode, and what
-        // shows can't be told this way (then a reveal is read as coming in).
-        '      var S = A(i)("ADBE Text Selectors"), sel = [], plain = true;',
-        '      for (j = 1; j <= S.numProperties; j++) {',
-        '        var adv = null, mode = 1;',
-        '        try { S(j)("ADBE Text Percent Start"); } catch (err3) { continue; }',
-        '        try { adv = S(j)("ADBE Text Range Advanced"); mode = Math.round(adv("ADBE Text Selector Mode").valueAtTime(AB_IN)); } catch (err5) {}',
-        '        if (mode != 1) plain = false;',
-        '        sel.push({ S: S(j), adv: adv, op: op, sc: sc });',
-        '      }',
-        '      if (plain) out = out.concat(sel);',
-        '    }',
-        '  } catch (err4) {}',
-        '  return out.length ? out : null;',
-        '}',
-        // How much of the text shows at t (0..1), going by its hiding animators.
-        'function ab_textVis(m, t) {',
-        '  var hidden = 0, i;',
-        '  for (i = 0; i < m.hide.length; i++) {',
-        '    var H = m.hide[i], S = H.S, f = 0, how = 0;',
-        // How much its animator hides what it selects, now.
-        '    try { if (H.op) how = Math.max(how, 1 - Math.max(0, Math.min(100, H.op.valueAtTime(t))) / 100); } catch (err4) {}',
-        '    try {',
-        '      if (H.sc) {',
-        '        var sv = H.sc.valueAtTime(t);',
-        '        how = Math.max(how, 1 - Math.max(0, Math.min(100, Math.min(Math.abs(sv[0]), Math.abs(sv[1])))) / 100);',
-        '      }',
-        '    } catch (err5) {}',
-        '    try {',
-        '      var adv = H.adv, units = 1, amt = 100, shape = 1, a, b;',
-        '      try { units = Math.round(adv("ADBE Text Range Units").valueAtTime(t)); } catch (err) {}',
-        '      try { amt = adv("ADBE Text Selector Max Amount").valueAtTime(t); } catch (err2) {}',
-        '      try { shape = Math.round(adv("ADBE Text Range Shape").valueAtTime(t)); } catch (err6) {}',
-        // The selected range, in percent of the line.
-        '      if (units == 2) {',
-        '        var len = Math.max(1, String(m.L.text.sourceText.valueAtTime(t)).length);',
-        '        var io = S("ADBE Text Index Offset").valueAtTime(t);',
-        '        a = (S("ADBE Text Index Start").valueAtTime(t) + io) / len * 100;',
-        '        b = (S("ADBE Text Index End").valueAtTime(t) + io) / len * 100;',
-        '      } else {',
-        '        var o = S("ADBE Text Percent Offset").valueAtTime(t);',
-        '        a = S("ADBE Text Percent Start").valueAtTime(t) + o;',
-        '        b = S("ADBE Text Percent End").valueAtTime(t) + o;',
-        '      }',
-        '      f = ab_selected(shape, Math.min(a, b), Math.max(a, b)) * Math.max(0, Math.min(100, amt)) / 100 * how;',
-        '    } catch (err3) { f = 0; }',
-        '    hidden = Math.max(hidden, f);',
-        '  }',
-        '  return 1 - hidden;',
-        '}',
-        // How much of a line a Range Selector selects, 0..1, from its Shape (1
-        // Square, 2 Ramp Up, 3 Ramp Down, 4 Triangle, 5 Round, 6 Smooth) over the
-        // range lo..hi (percent, may run past either end).
-        'function ab_selected(shape, lo, hi) {',
-        '  if (shape == 1 || shape < 1 || shape > 6) return (Math.max(0, Math.min(100, hi)) - Math.max(0, Math.min(100, lo))) / 100;',
-        '  var sum = 0, n = 50;',
-        '  for (var k = 0; k < n; k++) {',
-        '    var x = (k + 0.5) * 100 / n, u = hi > lo ? (x - lo) / (hi - lo) : (x < lo ? -1 : 2), v;',
-        '    if (shape == 2) v = Math.max(0, Math.min(1, u));',
-        '    else if (shape == 3) v = Math.max(0, Math.min(1, 1 - u));',
-        '    else if (u < 0 || u >= 1) v = 0;',
-        '    else if (shape == 4) v = 1 - Math.abs(2 * u - 1);',
-        '    else if (shape == 5) v = Math.sqrt(1 - (2 * u - 1) * (2 * u - 1));',
-        '    else v = 0.5 - 0.5 * Math.cos(2 * Math.PI * u);',
-        '    sum += v;',
-        '  }',
-        '  return sum / n;',
-        '}',
-        // L and its parents below the box. A box nested in this one doesn't hide its
-        // layers: they count here too, grown by its padding (see ab_geom).
-        'function ab_path(L) {',
-        '  var chain = [L], cur = L;',
-        '  for (var g = 0; g < 50 && cur.hasParent; g++) {',
-        '    var p = cur.parent;',
-        '    if (p.index == AB_BOX.index) return chain;',
-        '    chain.push(p);',
-        '    cur = p;',
-        '  }',
-        '  return null;',
-        '}',
+        // Each member with the way into the box's space: up its own chain to the
+        // first layer it shares with the box (chain), then down the box's (bchain).
         'function ab_members() {',
-        '  var out = [], n = thisComp.numLayers, bi = AB_BOX.index, i, j;',
-        '  for (i = 1; i <= n; i++) {',
-        '    if (i == bi) continue;',
+        '  var list = ab_list(), up = ab_up(AB_BOX), out = [], i, j, k;',
+        '  for (i = 0; i < list.length; i++) {',
         '    try {',
-        '      var L = thisComp.layer(i);',
-        '      if (!L.hasParent || L.hasVideo !== true) continue;',
-        '      if (AB_SKIP && !L.enabled) continue;',
-        '      var chain = ab_path(L);',
-        '      if (!chain || ab_isBox(L) || ab_isOldStroke(L) || ab_skips(L)) continue;',
-        '      var a = L.inPoint, b = L.outPoint, text = ab_isText(L);',
-        // in/out: a time-reversed layer has its in point after its out point.
-        '      var m = { L: L, i: i, chain: chain, text: text, lin: Math.min(a, b), lout: Math.max(a, b),',
-        '        nest: [], up: -1, cache: {}, tm: {}, ib: ab_ib(L), hide: text ? ab_hiders(L) : null, own: [] };',
-        // Nested boxes on the way up, and the nearest parent that is itself a
-        // member (its moves come with it: see ab_timeline).
-        '      for (j = 1; j < chain.length; j++) {',
-        '        if (ab_isBox(chain[j])) m.nest.push(j);',
-        '        else if (m.up < 0 && !ab_skipsEver(chain[j])) m.up = chain[j].index;',
+        '      var L = list[i], mine = ab_up(L), chain = [], meet = -1;',
+        '      for (j = 0; j < mine.length && meet < 0; j++) {',
+        '        for (k = 0; k < up.length; k++) if (up[k].index == mine[j].index) { meet = k; break; }',
+        '        if (meet < 0) chain.push(mine[j]);',
         '      }',
-        // A camera or light on the way up has no size to measure: leave it out.
-        '      for (j = 0; j < chain.length; j++) ab_xf(m, j, AB_IN);',
+        '      var a = L.inPoint, b = L.outPoint;',
+        // in/out: a time-reversed layer has its in point after its out point.
+        '      var m = { L: L, i: L.index, chain: chain, bchain: meet < 0 ? up : up.slice(0, meet), text: ab_isText(L),',
+        '        lin: Math.min(a, b), lout: Math.max(a, b), box: ab_isBox(L), sw: ab_switch(L), cache: {}, own: [] };',
+        // A camera or light has no size to measure: leave it out.
+        '      for (j = 0; j < chain.length; j++) ab_xf(chain[j], AB_IN);',
         '      L.sourceRectAtTime(0, false);',
         '      out.push(m);',
         '    } catch (err) {}',
@@ -307,18 +216,34 @@
         '  return out;',
         '}',
         // ---- geometry
-        // The transform of chain layer j at time T (cached).
-        'function ab_xf(m, j, T) {',
-        '  var key = j + "@" + T;',
-        '  if (m.tm[key]) return m.tm[key];',
-        '  var tr = m.chain[j].transform, r = tr.rotation.valueAtTime(T) * Math.PI / 180;',
+        // A layer's transform at time T (cached).
+        'var AB_TM = {};',
+        'function ab_xf(X, T) {',
+        '  var key = X.index + "@" + T;',
+        '  if (AB_TM[key]) return AB_TM[key];',
+        '  var tr = X.transform, r = tr.rotation.valueAtTime(T) * Math.PI / 180;',
         '  var q = { a: tr.anchorPoint.valueAtTime(T), s: tr.scale.valueAtTime(T), p: tr.position.valueAtTime(T), c: Math.cos(r), sn: Math.sin(r) };',
-        '  m.tm[key] = q;',
+        '  AB_TM[key] = q;',
         '  return q;',
         '}',
         'function ab_map(q, x, y) {',
         '  var dx = (x - q.a[0]) * q.s[0] / 100, dy = (y - q.a[1]) * q.s[1] / 100;',
         '  return [q.p[0] + dx * q.c - dy * q.sn, q.p[1] + dx * q.sn + dy * q.c];',
+        '}',
+        // The other way: from the parent's space into the layer's.
+        'function ab_unmap(q, x, y) {',
+        '  var dx = x - q.p[0], dy = y - q.p[1], sx = q.s[0], sy = q.s[1];',
+        '  if (Math.abs(sx) < 1e-6) sx = 1e-6;',
+        '  if (Math.abs(sy) < 1e-6) sy = 1e-6;',
+        '  return [(dx * q.c + dy * q.sn) * 100 / sx + q.a[0], (dy * q.c - dx * q.sn) * 100 / sy + q.a[1]];',
+        '}',
+        // A point of the member's at time T, in the box's space as the box is now:
+        // a layer that rides with the box keeps its place in it.
+        'function ab_toBox(m, T, x, y) {',
+        '  var p = [x, y], j;',
+        '  for (j = 0; j < m.chain.length; j++) p = ab_map(ab_xf(m.chain[j], T), p[0], p[1]);',
+        '  for (j = m.bchain.length - 1; j >= 0; j--) p = ab_unmap(ab_xf(m.bchain[j], AB_T), p[0], p[1]);',
+        '  return p;',
         '}',
         // sourceRectAtTime reads its time as the layer's own time: convert.
         'function ab_rect(m, t) {',
@@ -326,41 +251,16 @@
         '  try { lt = m.L.sourceTime(t); } catch (err) { lt = t - m.L.startTime; }',
         '  return m.L.sourceRectAtTime(lt, !m.text);',
         '}',
-        // What a nested box adds around its layers: padding, and half its stroke.
-        'function ab_nestPad(B, T) {',
-        '  var c = function (n) { try { return B.effect(n)(1).valueAtTime(T); } catch (err) { return 0; } };',
-        '  var w = 0, names = ["Stroke", "Gradient Stroke"];',
-        '  for (var i = 0; i < names.length; i++) {',
-        '    try { w = Math.max(w, B.content("AutoBox").content(names[i])("ADBE Vector Stroke Width").valueAtTime(T)); } catch (err) {}',
-        '  }',
-        '  var p = c("Padding") + w / 2;',
-        '  return [p + c("Extra Top"), p + c("Extra Right"), p + c("Extra Bottom"), p + c("Extra Left")];',
-        '}',
-        // A member's bounds in box space, placed where it is at time T. Inside a
-        // nested box it's grown by that box's padding, so the outer box fits the
-        // inner one without reading its (animated) rect.
+        // A member's bounds in box space, placed where it is at time T.
         'function ab_geom(m, T) {',
         '  var key = "g" + T;',
         '  if (m.cache[key]) return m.cache[key];',
-        '  var sr = ab_rect(m, T);',
-        '  var x = [sr.left, sr.left + sr.width, sr.left, sr.left + sr.width];',
-        '  var y = [sr.top, sr.top, sr.top + sr.height, sr.top + sr.height];',
-        '  var g = null, n = 0, j, k;',
-        '  for (j = 0; j < m.chain.length; j++) {',
-        '    var q = ab_xf(m, j, T);',
-        '    for (k = 0; k < 4; k++) {',
-        '      var p = ab_map(q, x[k], y[k]);',
-        '      x[k] = p[0]; y[k] = p[1];',
-        '    }',
-        '    if (n < m.nest.length && m.nest[n] == j + 1) {',
-        '      var pad = ab_nestPad(m.chain[j + 1], T);',
-        '      var l = Math.min(x[0], x[1], x[2], x[3]) - pad[3], r = Math.max(x[0], x[1], x[2], x[3]) + pad[1];',
-        '      var t = Math.min(y[0], y[1], y[2], y[3]) - pad[0], b = Math.max(y[0], y[1], y[2], y[3]) + pad[2];',
-        '      x = [l, r, l, r]; y = [t, t, b, b];',
-        '      n++;',
-        '    }',
+        '  var sr = ab_rect(m, T), xs = [sr.left, sr.left + sr.width], ys = [sr.top, sr.top + sr.height];',
+        '  var g = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };',
+        '  for (var k = 0; k < 4; k++) {',
+        '    var p = ab_toBox(m, T, xs[k % 2], ys[Math.floor(k / 2)]);',
+        '    g.l = Math.min(g.l, p[0]); g.t = Math.min(g.t, p[1]); g.r = Math.max(g.r, p[0]); g.b = Math.max(g.b, p[1]);',
         '  }',
-        '  g = { l: Math.min(x[0], x[1], x[2], x[3]), t: Math.min(y[0], y[1], y[2], y[3]), r: Math.max(x[0], x[1], x[2], x[3]), b: Math.max(y[0], y[1], y[2], y[3]) };',
         '  m.cache[key] = g;',
         '  return g;',
         '}',
@@ -371,13 +271,10 @@
         'function ab_padded(g) { return { l: g.l - AB_PL, t: g.t - AB_PT, r: g.r + AB_PR, b: g.b + AB_PB }; }',
         // Clear of each other (a little overlap allowed).
         'function ab_apart(a, b) { return ab_overlap(a, b) <= 0.05 * Math.min(ab_area(a), ab_area(b)) + 1e-9; }',
-        // Shown at time t: within its in/out points, opaque enough, not scaled away.
-        'function ab_present(m, t) {',
-        '  if (t < m.lin - AB_HALF || t >= m.lout) return false;',
-        '  return ab_shown(m, t);',
-        '}',
-        // Opaque enough and not scaled away at t (a move's end is read just inside
-        // the layer's life, so ending at its out point isn't hiding it).
+        // Opaque enough and not scaled away at t. Only where the box grows from
+        // reads this (a layer that fades in finds the box there); whether a layer
+        // counts is its switch's business. A move's end is read just inside the
+        // layer's life.
         'function ab_shownAt(m, t) { return ab_shown(m, Math.max(m.lin, Math.min(t, m.lout - AB_FD))); }',
         'function ab_shown(m, t) {',
         '  var key = "p" + t;',
@@ -386,7 +283,7 @@
         '  try { on = m.L.transform.opacity.valueAtTime(t) > 1; } catch (err) {}',
         '  if (on && m.hide) on = ab_textVis(m, t) > 0.01;',
         '  for (var j = 0; on && j < m.chain.length; j++) {',
-        '    var s = ab_xf(m, j, t).s;',
+        '    var s = ab_xf(m.chain[j], t).s;',
         '    if (Math.abs(s[0]) < 0.5 || Math.abs(s[1]) < 0.5) on = false;',
         '  }',
         '  m.cache[key] = on;',
@@ -416,14 +313,12 @@
         '    va = vb;',
         '  }',
         '}',
-        // The member's own moves: its transform, opacity and text, and those of any
-        // nested box or skipped layer between it and the next member up.
+        // The member's own moves: its transform, opacity and text, and those of the
+        // layers above it (a null it rides) on the way to the box's space.
         'function ab_moves(m) {',
         '  var segs = [], j, i;',
         '  for (j = 0; j < m.chain.length; j++) {',
-        '    var X = m.chain[j];',
-        '    if (j > 0 && X.index == m.up) break;',
-        '    var tr = X.transform;',
+        '    var tr = m.chain[j].transform;',
         '    var props = [[tr.position, 0], [tr.scale, 1], [tr.rotation, 2], [tr.anchorPoint, 0]];',
         '    if (!tr.position.numKeys) {',
         '      try { props.push([tr.xPosition, 0], [tr.yPosition, 0]); } catch (err) {}',
@@ -449,7 +344,7 @@
         '        var S = A(i)("ADBE Text Selectors");',
         '        for (j = 1; j <= S.numProperties; j++) {',
         '          var names = ["ADBE Text Percent Start", "ADBE Text Percent End", "ADBE Text Percent Offset",',
-        '            "ADBE Text Index Start", "ADBE Text Index End", "ADBE Text Index Offset", "ADBE Text Selector Max Amount"];',
+        '            "ADBE Text Index Start", "ADBE Text Index End", "ADBE Text Index Offset"];',
         '          for (var n = 0; n < names.length; n++) {',
         '            try { ab_segs(S(j)(names[n]), 4, segs); } catch (err5) {}',
         '          }',
@@ -511,6 +406,11 @@
         '    }',
         '  }',
         '}',
+        // Whether a move changes where the member is or how big it is.
+        'function ab_moved(m, v) {',
+        '  var a = ab_geom(m, v.s0), b = ab_geom(m, v.e);',
+        '  return Math.abs(a.l - b.l) + Math.abs(a.t - b.t) + Math.abs(a.r - b.r) + Math.abs(a.b - b.b) > 0.5;',
+        '}',
         // How far along a curve is at t: the value projected onto the line from a to
         // b, so the box keeps the layer's easing, overshoot and bounce.
         'function ab_proj(d, t) {',
@@ -526,7 +426,7 @@
         '  }',
         '  return Math.max(-0.5, Math.min(1.5, p));',
         '}',
-        // ---- when each member is in
+        // ---- when each member counts
         // A morph: over [s, e] on curve d (picked up at p0 when it starts mid-way),
         // or instantaneous (Morph Time around s), or a snap. T: when the member is
         // measured (-1: live).
@@ -548,288 +448,58 @@
         '  if (p <= 1) return (p - p0) / (1 - p0);',
         '  return p;',
         '}',
-        // Is the member in before its first move? Out if it isn't shown, or it's
-        // moving in as it appears; in if it never really goes anywhere, or its
-        // first big move hides it. Otherwise that move is ambiguous (coming in, or
-        // leaving?). Then, in turn: the reading where it always comes back to the
-        // same spot; the pose where it was when the box was made; the pose nearer the
-        // other layers; the one inside the frame; and last, a layer that sat still
-        // for a second or more was already in. Moves over before its in point (a
-        // trimmed head) don't count: it appears where they left it.
-        'function ab_startsIn(m, mv, H) {',
-        '  if (!ab_shownAt(m, m.lin)) return false;',
-        '  var tr = [], i;',
-        '  for (i = 0; i < mv.length; i++) if (mv[i].e > m.lin + AB_HALF && ab_trans(m, mv[i])) tr.push(mv[i]);',
-        '  if (!tr.length) return true;',
-        '  var first = tr[0], d;',
-        // Moving as it appears: coming in, unless it moves off its own home.
-        '  if (first.s <= m.lin + AB_HALF) return ab_leavesHome(m, ab_geom(m, first.s0), ab_geom(m, first.e));',
-        '  if (!ab_shownAt(m, first.e)) return true;',
-        // A reveal by an animator that doesn't hide what it selects: read as coming in.
-        '  if (first.reveal && !m.hide) return false;',
-        '  if (tr.length > 1) {',
-        '    var poses = [ab_geom(m, first.s0)], a = true, b = true, j;',
-        '    for (i = 0; i < tr.length; i++) poses.push(ab_geom(m, tr[i].e));',
-        '    for (i = 0; i < poses.length; i++) {',
-        '      for (j = i + 2; j < poses.length; j += 2) {',
-        '        if (ab_apart(ab_padded(poses[i]), poses[j])) {',
-        '          if (i % 2) b = false;',
-        '          else a = false;',
-        '        }',
-        '      }',
-        '    }',
-        '    if (a && !b) return true;',
-        '    if (b && !a) return false;',
+        // [on, off) runs: its switch is on and it's between its in and out points.
+        // Checkbox keys hold.
+        'function ab_runs(m) {',
+        '  var runs = [], sw = m.sw, a = m.lin, b = m.lout, i;',
+        '  if (!sw || !sw.numKeys) {',
+        '    if (!sw || sw.valueAtTime(a) > 0) runs.push([a, b]);',
+        '    return runs;',
         '  }',
-        '  d = ab_moreIn(m, ab_geom(m, first.s0), ab_geom(m, first.e), H);',
-        '  if (d) return d < 0;',
-        '  return first.s - m.lin >= 1;',
-        '}',
-        // Is pose ge more in than pose gs (1), less in (-1), or can't tell (0)? By
-        // where the layer was when the box was made, then nearness to the other
-        // layers (H), then how much is inside the frame.
-        'function ab_moreIn(m, gs, ge, H) {',
-        '  var fs, fe;',
-        '  if (AB_HOME) {',
-        '    var own = ab_ownHome(m, gs, ge);',
-        '    fs = ab_onHome(gs, own);',
-        '    fe = ab_onHome(ge, own);',
-        '    if (fe - fs > 0.25) return own && ab_swap(ge, gs, own) ? -1 : 1;',
-        '    if (fs - fe > 0.25) return own && ab_swap(gs, ge, own) ? 1 : -1;',
+        '  var on = sw.valueAtTime(a) > 0, start = a;',
+        '  for (i = 1; i <= sw.numKeys; i++) {',
+        '    var k = sw.key(i), v = k.value > 0;',
+        '    if (k.time <= a + AB_HALF) continue;',
+        '    if (k.time >= b) break;',
+        '    if (v && !on) start = k.time;',
+        '    if (!v && on) runs.push([start, k.time]);',
+        '    on = v;',
         '  }',
-        '  if (H) {',
-        '    fs = ab_gap(gs, H);',
-        '    fe = ab_gap(ge, H);',
-        '    if (fs - fe > 5) return 1;',
-        '    if (fe - fs > 5) return -1;',
-        '  }',
-        '  fs = ab_inFrame(gs);',
-        '  fe = ab_inFrame(ge);',
-        '  if (fe - fs > 0.25) return 1;',
-        '  if (fs - fe > 0.25) return -1;',
-        '  return 0;',
+        '  if (on) runs.push([start, b]);',
+        '  return runs;',
         '}',
-        // The home written for this layer ([l, t, r, b, index, name]): the one with
-        // its name (its index tells apart layers of the same name), else the only
-        // one of its size (renamed, or a text layer whose text was edited). null:
-        // go by all of them. An index alone means nothing: layers move in the stack.
-        'function ab_ownHome(m, gs, ge) {',
-        '  var named = [], same = [], i, nm = m.L.name;',
-        '  var fits = function (h, g) {',
-        '    var w = g.r - g.l, ht = g.b - g.t;',
-        '    return Math.abs(h[2] - h[0] - w) <= 2 + 0.02 * w && Math.abs(h[3] - h[1] - ht) <= 2 + 0.02 * ht;',
-        '  };',
-        '  for (i = 0; i < AB_HOME.length; i++) if (AB_HOME[i].length > 5 && AB_HOME[i][5] === nm) named.push(AB_HOME[i]);',
-        '  if (named.length == 1) return named[0];',
-        '  for (i = 0; i < named.length; i++) if (named[i][4] == m.L.index) return named[i];',
-        '  var list = named.length ? named : AB_HOME;',
-        '  for (i = 0; i < list.length; i++) if (fits(list[i], gs) || fits(list[i], ge)) same.push(list[i]);',
-        '  if (same.length < 2) return same.length ? same[0] : null;',
-        // Several of its size: the one it sits on in either pose, if clearly so.
-        '  var best = null, top = 0, next = 0;',
-        '  for (i = 0; i < same.length; i++) {',
-        '    var o = Math.max(ab_onHome(gs, same[i]), ab_onHome(ge, same[i]));',
-        '    if (o > top) { next = top; top = o; best = same[i]; } else if (o > next) next = o;',
-        '  }',
-        '  return top >= 0.5 && top - next >= 0.1 ? best : null;',
-        '}',
-        // Moving as it appears, it was on screen on its own home when the box was
-        // made and moves off it: it was in, and is going.
-        'function ab_leavesHome(m, gs, ge) {',
-        '  if (!AB_HOME) return false;',
-        '  var own = ab_ownHome(m, gs, ge);',
-        '  if (!own || ab_inFrame({ l: own[0], t: own[1], r: own[2], b: own[3] }) < 0.5) return false;',
-        '  return ab_onHome(gs, own) >= 0.75 && ab_onHome(ge, own) <= 0.25 && !ab_swap(gs, ge, own);',
-        '}',
-        // The layer was at pose `was` when the box was made, but its other pose `to`
-        // is right where another layer was then, and `was` isn't: a swap, so `to`
-        // is the pose that's in (the box was made before or after the swap).
-        'function ab_swap(was, to, own) {',
-        '  var on = function (g) {',
-        '    var best = 0;',
-        '    for (var i = 0; i < AB_HOME.length; i++) {',
-        '      var h = AB_HOME[i];',
-        '      if (h === own) continue;',
-        '      var r = { l: h[0], t: h[1], r: h[2], b: h[3] };',
-        '      best = Math.max(best, ab_overlap(g, r) / Math.max(1e-9, Math.min(ab_area(g), ab_area(r))));',
-        '    }',
-        '    return best;',
-        '  };',
-        '  return on(to) >= 0.9 && on(was) < 0.9;',
-        '}',
-        // How much of a rect lies on its home (or, without one, where any of the
-        // layers were when the box was made).
-        'function ab_onHome(g, own) {',
-        '  var o = 0, list = own ? [own] : AB_HOME;',
-        '  for (var i = 0; i < list.length; i++) {',
-        '    var h = list[i];',
-        '    o += ab_overlap(g, { l: h[0], t: h[1], r: h[2], b: h[3] });',
-        '  }',
-        '  return Math.min(1, o / Math.max(1e-9, ab_area(g)));',
-        '}',
-        // Distance between two rects (0 when they touch or overlap).
-        'function ab_gap(a, b) {',
-        '  var dx = Math.max(0, a.l - b.r, b.l - a.r), dy = Math.max(0, a.t - b.b, b.t - a.b);',
-        '  return Math.sqrt(dx * dx + dy * dy);',
-        '}',
-        // How much of a box-space rect is inside the comp frame.
-        'function ab_inFrame(g) {',
-        '  var xs = [], ys = [], k;',
-        '  for (k = 0; k < 4; k++) {',
-        '    var c = AB_BOX.toComp([k % 2 ? g.r : g.l, k < 2 ? g.t : g.b], AB_IN);',
-        '    xs.push(c[0]); ys.push(c[1]);',
-        '  }',
-        '  var f = { l: Math.min(xs[0], xs[1], xs[2], xs[3]), t: Math.min(ys[0], ys[1], ys[2], ys[3]), r: Math.max(xs[0], xs[1], xs[2], xs[3]), b: Math.max(ys[0], ys[1], ys[2], ys[3]) };',
-        '  return ab_overlap(f, { l: 0, t: 0, r: thisComp.width, b: thisComp.height }) / Math.max(1e-9, ab_area(f));',
-        '}',
-        // A move that takes the member somewhere else entirely (clear of where it
-        // was, padding included), shows or hides it, or reveals its text.
-        'function ab_trans(m, mv) {',
-        '  if (mv.trans !== undefined) return mv.trans;',
-        '  var ps = ab_shownAt(m, mv.s0), pe = ab_shownAt(m, mv.e);',
-        '  mv.trans = ps != pe || mv.reveal || ab_apart(ab_padded(ab_geom(m, mv.s0)), ab_geom(m, mv.e));',
-        '  return mv.trans;',
-        '}',
-        // Where a member sits once it's in: for the others' "is it in?" question.
-        'function ab_home(m, mv) {',
-        '  for (var i = 0; i < mv.length; i++) {',
-        '    if (mv[i].e <= m.lin + AB_HALF || !ab_trans(m, mv[i])) continue;',
-        '    if (mv[i].s <= m.lin + AB_HALF || !ab_shownAt(m, m.lin)) return ab_geom(m, mv[i].e);',
-        '    break;',
-        '  }',
-        '  return ab_geom(m, m.lin);',
-        '}',
-        // Automatic: in/out intervals [{ a, enter, b, leave }] and repositions.
-        // While a layer is in, a move that hides it, or clears where it was and
-        // takes it less in, takes it out. A move under way while it comes in (a
-        // fade shorter than its slide), or straight after (a second leg, an arc
-        // through a middle key), is the rest of the way in unless it goes less in.
-        // Its out point takes it out.
-        'function ab_auto(m, mv, H) {',
-        '  var tl = { segs: [], repos: [] }, cur = null, last = null, until = -1e9, rev = null, i;',
-        '  var open = function (s, ev, T) {',
-        '    cur = { a: s, enter: ev, b: 1e9, leave: null };',
-        '    tl.segs.push(cur);',
-        '    last = ab_geom(m, T);',
-        '    until = ev.e;',
-        '  };',
-        '  if (ab_startsIn(m, mv, H)) open(m.lin, ab_ev(m, 0, m.lin, null, m.lin), m.lin);',
-        '  for (i = 0; i < mv.length; i++) {',
-        '    var v = mv[i];',
-        '    if (v.e <= m.lin + AB_HALF || v.s >= m.lout) continue;',
-        '    if (!cur) {',
-        '      if (ab_trans(m, v) && ab_shownAt(m, v.e)) {',
-        '        var s = Math.max(m.lin, v.s);',
-        '        open(s, ab_ev(m, 0, s, v, v.e), v.e);',
-        '        until = Math.max(until, v.e);',
-        '        rev = v.reveal ? v.d : null;',
-        '      }',
-        '      continue;',
-        '    }',
-        '    var ge = ab_geom(m, v.e), dir = ab_moreIn(m, ab_geom(m, v.s0), ge, H);',
-        '    var more = v.s < until - AB_HALF || (v.s <= until + AB_HALF ? dir >= 0 : dir > 0);',
-        '    if (!ab_shownAt(m, v.e) || ab_unreveal(m, v, rev) || (!more && ab_apart(ab_padded(last), ge))) {',
-        // (Leaving the moment it's in: still in for that moment.)
-        '      cur.b = Math.max(v.s, cur.a + AB_HALF);',
-        '      cur.leave = v;',
-        '      cur = null;',
-        '      rev = null;',
-        '      continue;',
-        '    }',
-        '    if (more) until = Math.max(until, v.e);',
-        '    if (v.d || v.e - v.s < AB_HALF || v.txt) {',
-        '      tl.repos.push(ab_ev(m, 1, v.s, v, v.e));',
-        '      last = ge;',
-        '    }',
-        '  }',
-        '  if (cur && m.lout < AB_OUT - AB_HALF) cur.b = m.lout;',
-        '  return tl;',
-        '}',
-        // Without animators that hide text (then whether it shows tells), a reveal
-        // that runs back the way the layer's entrance revealed it takes it out.
-        'function ab_unreveal(m, v, rev) {',
-        '  if (!rev || m.hide || !v.reveal) return false;',
-        '  for (var i = 0; i < v.segs.length; i++) {',
-        '    var sg = v.segs[i];',
-        '    if (sg.P === rev.P && (sg.b - sg.a) * (rev.b - rev.a) < 0) return true;',
-        '  }',
-        '  return false;',
-        '}',
-        // The In Box menu: In / Out / Skip where it says so, Auto elsewhere.
-        'function ab_override(m, mv, auto) {',
-        '  var ib = m.ib, cuts = [m.lin], i, j, k;',
-        '  for (i = 1; i <= ib.numKeys; i++) cuts.push(ib.key(i).time);',
-        '  for (i = 0; i < auto.segs.length; i++) cuts.push(auto.segs[i].a, auto.segs[i].b);',
-        '  cuts.sort(function (x, y) { return x - y; });',
-        '  var tl = { segs: [], repos: [] }, cur = null, prev = -1e9;',
-        '  var inAt = function (t) {',
-        '    var mode = ab_mode(ib, t);',
-        '    return mode == 2 || (mode == 1 && ab_seg(auto, t) !== null);',
-        '  };',
-        '  for (i = 0; i < cuts.length; i++) {',
-        '    var t = cuts[i];',
-        '    if (t < m.lin || t >= m.lout || t - prev < 1e-9) continue;',
-        '    prev = t;',
-        '    var on = inAt(t);',
-        '    if (on && !cur) {',
-        '      var sg = ab_mode(ib, t) == 1 ? ab_seg(auto, t) : null;',
-        '      var ev = sg && Math.abs(sg.a - t) < 1e-9 ? sg.enter : null;',
-        '      if (!ev) {',
-        '        var off = 1e9;',
-        '        for (k = i + 1; k < cuts.length; k++) if (!inAt(cuts[k])) { off = cuts[k]; break; }',
-        '        ev = ab_switchOn(m, mv, t, off);',
-        '      }',
-        '      cur = { a: t, enter: ev, b: 1e9, leave: null };',
-        '      tl.segs.push(cur);',
-        '    } else if (!on && cur) {',
-        '      var ended = ab_mode(ib, t) == 1 ? ab_segEnding(auto, t) : null;',
-        '      cur.b = t;',
-        '      cur.leave = ended ? ended.leave : null;',
-        '      cur = null;',
-        '    }',
-        '  }',
-        '  if (cur && m.lout < AB_OUT - AB_HALF) cur.b = m.lout;',
-        // Repositions: Auto's while in Auto, every move while In.
-        '  for (i = 0; i < tl.segs.length; i++) {',
-        '    var S = tl.segs[i];',
-        '    for (j = 0; j < auto.repos.length; j++) {',
-        '      var r = auto.repos[j];',
-        '      if (r.s > S.a && r.s < S.b && ab_mode(ib, r.s) == 1) tl.repos.push(r);',
-        '    }',
-        '    for (j = 0; j < mv.length; j++) {',
-        '      var v = mv[j];',
-        '      if (v.s > S.a + AB_HALF && v.s < S.b && v !== S.enter.mv && ab_mode(ib, v.s) == 2 &&',
-        '          (v.d || v.e - v.s < AB_HALF || v.txt)) tl.repos.push(ab_ev(m, 1, v.s, v, v.e));',
-        '    }',
-        '  }',
-        '  return tl;',
-        '}',
-        'function ab_seg(tl, t) {',
-        '  for (var i = 0; i < tl.segs.length; i++) if (tl.segs[i].a <= t + 1e-9 && t < tl.segs[i].b) return tl.segs[i];',
-        '  return null;',
-        '}',
-        'function ab_segEnding(tl, t) {',
-        '  for (var i = 0; i < tl.segs.length; i++) if (Math.abs(tl.segs[i].b - t) < 1e-9) return tl.segs[i];',
-        '  return null;',
-        '}',
-        // Switched in at a: borrow a move that's under way or starts within Morph
-        // Time; otherwise morph over Morph Time to where it next settles.
+        // Switched on at a: borrow a move that's under way or starts within Morph
+        // Time (its curve, measured where it ends); otherwise morph over Morph Time
+        // to where it is (or lands, if it jumps right then).
         'function ab_switchOn(m, mv, a, b) {',
-        '  var mt = ab_mt(a), i, ev;',
+        '  var mt = ab_mt(a), T = a, i;',
         '  for (i = 0; i < mv.length; i++) {',
         '    var v = mv[i];',
-        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
+        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d && ab_moved(m, v)) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
         '  }',
-        '  var T = a;',
-        '  for (i = 0; i < mv.length; i++) {',
-        '    if (mv[i].s >= a && mv[i].s < b) {',
-        '      T = mv[i].e;',
-        '      break;',
+        '  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF) T = Math.max(T, mv[i].e);',
+        '  return ab_ev(m, 0, a, null, T);',
+        '}',
+        // The member's in/out intervals [{ a, enter, b, leave }] and the moves the box
+        // follows while it's in (each to where it ends, on its curve).
+        'function ab_timeline(m) {',
+        '  var tl = { segs: [], repos: [] }, runs = ab_runs(m), i, j;',
+        '  for (i = 0; i < runs.length; i++) {',
+        '    var a = runs[i][0], b = runs[i][1];',
+        '    var ev = m.live ? ab_ev(m, 0, a, null, -1) : ab_switchOn(m, m.mv, a, b);',
+        // In at the box's first frame: the box is there from the start.
+        '    if (a <= AB_IN + AB_HALF && !ev.d) ev.snap = true;',
+        '    var out = null;',
+        '    for (j = 0; j < m.mv.length && b < 1e8; j++) if (Math.abs(m.mv[j].s - b) <= AB_HALF) out = m.mv[j];',
+        '    tl.segs.push({ a: a, enter: ev, b: b >= Math.min(AB_OUT, 1e8) - AB_HALF ? 1e9 : b, leave: out });',
+        '    if (m.live) continue;',
+        '    for (j = 0; j < m.mv.length; j++) {',
+        '      var v = m.mv[j];',
+        '      if (v === ev.mv || v.s <= a + AB_HALF || v.s >= b - AB_HALF || !ab_moved(m, v)) continue;',
+        '      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, v.s, v, v.e));',
         '    }',
         '  }',
-        '  ev = ab_ev(m, 0, a, null, T);',
-        '  if (a <= AB_IN + AB_HALF) ev.snap = true;',
-        '  return ev;',
+        '  return ab_jitter(m, tl);',
         '}',
         // Expressions, not keyframes, move it (wiggle, a counter, a rig, a wiggle on
         // top of keys): the box follows it frame by frame. Read by sampling its life
@@ -878,47 +548,6 @@
         '  }',
         '  return t;',
         '}',
-        // Each member's final timeline. A member parented to another member is in
-        // only while that one is, and moves with it.
-        'function ab_timelines(members) {',
-        '  var byIndex = {}, homes = [], i, j;',
-        '  for (i = 0; i < members.length; i++) {',
-        '    var m = members[i];',
-        '    byIndex[m.i] = m;',
-        '    m.mv = ab_moves(m);',
-        '    m.live = m.dense || ab_live(m);',
-        '    homes.push(ab_home(m, m.mv));',
-        '  }',
-        '  for (i = 0; i < members.length; i++) {',
-        '    var H = null;',
-        '    for (j = 0; j < members.length; j++) {',
-        '      if (j == i || members[j].up == members[i].i) continue;',
-        '      var h = homes[j];',
-        '      H = H ? { l: Math.min(H.l, h.l), t: Math.min(H.t, h.t), r: Math.max(H.r, h.r), b: Math.max(H.b, h.b) } : h;',
-        '    }',
-        '    members[i].H = H;',
-        '  }',
-        '  var done = {};',
-        '  var get = function (m) {',
-        '    if (done[m.i]) return done[m.i];',
-        '    done[m.i] = { segs: [], repos: [] };',
-        '    var tl;',
-        '    if (m.live) {',
-        '      tl = { segs: [{ a: m.lin, enter: ab_ev(m, 0, m.lin, null, -1), b: m.lout < AB_OUT - AB_HALF ? m.lout : 1e9, leave: null }], repos: [] };',
-        '      if (m.lin <= AB_IN + AB_HALF) tl.segs[0].enter.snap = true;',
-        '    } else {',
-        '      var auto = ab_auto(m, m.mv, m.H);',
-        '      if (m.lin <= AB_IN + AB_HALF && auto.segs.length && auto.segs[0].a <= m.lin && !auto.segs[0].enter.d) auto.segs[0].enter.snap = true;',
-        '      tl = m.ib ? ab_override(m, m.mv, auto) : auto;',
-        '      tl = ab_jitter(m, tl);',
-        '    }',
-        '    var up = byIndex[m.up];',
-        '    if (up) tl = ab_gate(m, tl, get(up));',
-        '    done[m.i] = tl;',
-        '    return tl;',
-        '  };',
-        '  for (i = 0; i < members.length; i++) members[i].tl = get(members[i]);',
-        '}',
         // Many little moves (wiggler keys) don't reshape the box: it holds a shape
         // that covers every one of them. Source Text changes still reshape it.
         'function ab_jitter(m, tl) {',
@@ -934,40 +563,15 @@
         '  }',
         '  return tl;',
         '}',
-        // In only while its parent member is; it comes in, moves and leaves with it.
-        'function ab_gate(m, own, up) {',
-        '  var out = { segs: [], repos: [] }, i, j;',
-        '  for (i = 0; i < own.segs.length; i++) {',
-        '    for (j = 0; j < up.segs.length; j++) {',
-        '      var A = own.segs[i], B = up.segs[j], a = Math.max(A.a, B.a), b = Math.min(A.b, B.b);',
-        '      if (a >= b) continue;',
-        '      var src = A.a >= B.a ? A.enter : B.enter, ev = src;',
-        '      if (src.m !== m) {',
-        '        ev = ab_ev(m, 0, src.s, null, src.T);',
-        '        ev.d = src.d; ev.p0 = src.p0; ev.e = src.e; ev.inst = src.inst; ev.snap = src.snap; ev.mv = src.mv;',
-        '      }',
-        '      out.segs.push({ a: a, enter: ev, b: b, leave: A.b <= B.b ? A.leave : B.leave });',
-        '    }',
+        // Each member's timeline. Moved by expressions or dense keys, or a box
+        // itself (it morphs on its own): followed frame by frame.
+        'function ab_timelines(members) {',
+        '  for (var i = 0; i < members.length; i++) {',
+        '    var m = members[i];',
+        '    m.mv = ab_moves(m);',
+        '    m.live = m.box || m.dense || ab_live(m);',
+        '    m.tl = ab_timeline(m);',
         '  }',
-        '  var add = function (list) {',
-        '    for (var k = 0; k < list.length; k++) {',
-        '      var r = list[k];',
-        '      for (var n = 0; n < out.segs.length; n++) {',
-        '        if (r.s >= out.segs[n].a && r.s < out.segs[n].b) {',
-        '          var ev = r;',
-        '          if (r.m !== m) {',
-        '            ev = ab_ev(m, 1, r.s, null, r.T);',
-        '            ev.d = r.d; ev.p0 = r.p0; ev.e = r.e; ev.inst = r.inst; ev.snap = r.snap; ev.mv = r.mv;',
-        '          }',
-        '          out.repos.push(ev);',
-        '          break;',
-        '        }',
-        '      }',
-        '    }',
-        '  };',
-        '  add(own.repos);',
-        '  add(up.repos);',
-        '  return out;',
         '}',
         // ---- the box over time
         'function ab_grow(lo, hi, min, a) {',
@@ -1016,13 +620,13 @@
         '  if (!ab_shownAt(m, tOut)) {',
         '    var scaled = false;',
         '    for (j = 0; j < m.chain.length; j++) {',
-        '      var sc = ab_xf(m, j, tOut).s;',
+        '      var sc = ab_xf(m.chain[j], tOut).s;',
         '      if (Math.abs(sc[0]) < 0.5 || Math.abs(sc[1]) < 0.5) scaled = true;',
         '    }',
-        '    if (!scaled) return leaving ? ab_anchorPt(R) : R;',
-        '    var q0 = ab_xf(m, 0, tIn), q = [q0.p[0], q0.p[1]];',
-        '    for (j = 1; j < m.chain.length; j++) q = ab_map(ab_xf(m, j, tIn), q[0], q[1]);',
-        '    return ab_point(Math.max(R.l, Math.min(R.r, q[0])), Math.max(R.t, Math.min(R.b, q[1])));',
+        '    if (!scaled || !m.chain.length) return leaving ? ab_anchorPt(R) : R;',
+        // A scale-in grows from the layer's anchor point.
+        '    var q = ab_xf(m.chain[0], tIn), p = ab_toBox(m, tIn, q.a[0], q.a[1]);',
+        '    return ab_point(Math.max(R.l, Math.min(R.r, p[0])), Math.max(R.t, Math.min(R.b, p[1])));',
         '  }',
         '  if (still) return ab_anchorPt(R);',
         // (dx, dy) runs from where it's out to where it's in: coming in, grow from
@@ -1274,18 +878,22 @@
         '    box.b = Math.max(box.b, c.b);',
         '  }',
         '}',
-        // Smart Animate off: wrap whatever is shown right now.
+        // Follow Every Frame: wrap the members that count right now, where they are.
         'function ab_wrap(members, t) {',
-        '  var set = [], i;',
+        '  var set = [], i, j;',
         '  for (i = 0; i < members.length; i++) {',
-        '    var m = members[i], mode = ab_mode(m.ib, t);',
-        '    if (mode == 3 || mode == 4 || !ab_present(m, t)) continue;',
-        '    set.push([m, t]);',
+        '    var runs = ab_runs(members[i]);',
+        '    for (j = 0; j < runs.length; j++) {',
+        '      if (t >= runs[j][0] - AB_HALF && t < runs[j][1]) {',
+        '        set.push([members[i], t]);',
+        '        break;',
+        '      }',
+        '    }',
         '  }',
         '  return set.length ? ab_fit(set, t) : null;',
         '}',
         // Freeze: runs of the checkbox being on, as [start, end).
-        'function ab_runs() {',
+        'function ab_frozen() {',
         '  var F = null, runs = [];',
         '  try { F = AB_BOX.effect("Freeze")(1); } catch (err) { return runs; }',
         '  var on = (F.numKeys ? F.key(1).value : F.value) > 0, start = -1e9;',
@@ -1305,14 +913,14 @@
         'function ab_solve() {',
         '  if (!AB_BOX) return null;',
         '  var members = ab_members(), E = null, i;',
-        '  if (AB_SMART) {',
+        '  if (!AB_FOLLOW) {',
         '    ab_timelines(members);',
         '    E = ab_events(members);',
         '  }',
-        '  var live = function (t) { return AB_SMART ? ab_smart(E, t) : ab_wrap(members, t); };',
+        '  var live = function (t) { return AB_FOLLOW ? ab_wrap(members, t) : ab_smart(E, t); };',
         // Freeze holds what's shown when it turns on (frozen from the start: what's
-        // shown when it turns off, or the settled box), then eases back.
-        '  var runs = ab_runs(), shown = null, held = null, rel = -1e9, r;',
+        // shown when it turns off, or the box at its last frame), then eases back.
+        '  var runs = ab_frozen(), held = null, rel = -1e9, r;',
         '  var at = function (t) {',
         '    var v = live(t);',
         '    if (held && t >= rel && t < rel + ab_mt(rel)) v = ab_mix(held, v, ab_ease((t - rel) / ab_mt(rel), rel));',
@@ -1329,20 +937,354 @@
         '    rel = r[1];',
         '  }',
         '  return at(AB_T);',
+        '}'
+    ].join("\n");
+
+    var ANALYSIS = [
+        // ---- text that shows: animators that hide what they select
+        // Text animators that hide what they select (Opacity or Scale near 0, at
+        // the start or at any of their keys): with these, how much of the text shows
+        // can be read off their Range Selectors and how much they hide.
+        'function ab_hiders(L) {',
+        '  var out = [], i, j, k;',
+        '  var low = function (P, scale) {',
+        '    var v = [P.valueAtTime(AB_IN)];',
+        '    for (k = 1; k <= P.numKeys; k++) v.push(P.key(k).value);',
+        '    for (k = 0; k < v.length; k++) {',
+        '      if (scale ? Math.abs(v[k][0]) < 1 || Math.abs(v[k][1]) < 1 : v[k] < 50) return true;',
+        '    }',
+        '    return false;',
+        '  };',
+        '  try {',
+        '    var A = L("ADBE Text Properties")("ADBE Text Animators");',
+        '    for (i = 1; i <= A.numProperties; i++) {',
+        '      var P = A(i)("ADBE Text Animator Properties"), op = null, sc = null;',
+        '      try { op = P("ADBE Text Opacity"); if (!low(op, false)) op = null; } catch (err) { op = null; }',
+        '      try { sc = P("ADBE Text Scale 3D"); if (!low(sc, true)) sc = null; } catch (err2) { sc = null; }',
+        '      if (!op && !sc) continue;',
+        // Range Selectors that add to the selection; any other Mode, and what
+        // shows can't be told this way (then a reveal is read as coming in).
+        '      var S = A(i)("ADBE Text Selectors"), sel = [], plain = true;',
+        '      for (j = 1; j <= S.numProperties; j++) {',
+        '        var adv = null, mode = 1;',
+        '        try { S(j)("ADBE Text Percent Start"); } catch (err3) { continue; }',
+        '        try { adv = S(j)("ADBE Text Range Advanced"); mode = Math.round(adv("ADBE Text Selector Mode").valueAtTime(AB_IN)); } catch (err5) {}',
+        '        if (mode != 1) plain = false;',
+        '        sel.push({ S: S(j), adv: adv, op: op, sc: sc });',
+        '      }',
+        '      if (plain) out = out.concat(sel);',
+        '    }',
+        '  } catch (err4) {}',
+        '  return out.length ? out : null;',
         '}',
-        // For the In Box button and tests: member idx's timeline as [time, 1 in / 0 out].
+        // How much of the text shows at t (0..1), going by its hiding animators.
+        'function ab_textVis(m, t) {',
+        '  var hidden = 0, i;',
+        '  for (i = 0; i < m.hide.length; i++) {',
+        '    var H = m.hide[i], S = H.S, f = 0, how = 0;',
+        // How much its animator hides what it selects, now.
+        '    try { if (H.op) how = Math.max(how, 1 - Math.max(0, Math.min(100, H.op.valueAtTime(t))) / 100); } catch (err4) {}',
+        '    try {',
+        '      if (H.sc) {',
+        '        var sv = H.sc.valueAtTime(t);',
+        '        how = Math.max(how, 1 - Math.max(0, Math.min(100, Math.min(Math.abs(sv[0]), Math.abs(sv[1])))) / 100);',
+        '      }',
+        '    } catch (err5) {}',
+        '    try {',
+        '      var adv = H.adv, units = 1, amt = 100, shape = 1, a, b;',
+        '      try { units = Math.round(adv("ADBE Text Range Units").valueAtTime(t)); } catch (err) {}',
+        '      try { amt = adv("ADBE Text Selector Max Amount").valueAtTime(t); } catch (err2) {}',
+        '      try { shape = Math.round(adv("ADBE Text Range Shape").valueAtTime(t)); } catch (err6) {}',
+        // The selected range, in percent of the line.
+        '      if (units == 2) {',
+        '        var len = Math.max(1, String(m.L.text.sourceText.valueAtTime(t)).length);',
+        '        var io = S("ADBE Text Index Offset").valueAtTime(t);',
+        '        a = (S("ADBE Text Index Start").valueAtTime(t) + io) / len * 100;',
+        '        b = (S("ADBE Text Index End").valueAtTime(t) + io) / len * 100;',
+        '      } else {',
+        '        var o = S("ADBE Text Percent Offset").valueAtTime(t);',
+        '        a = S("ADBE Text Percent Start").valueAtTime(t) + o;',
+        '        b = S("ADBE Text Percent End").valueAtTime(t) + o;',
+        '      }',
+        '      f = ab_selected(shape, Math.min(a, b), Math.max(a, b)) * Math.max(0, Math.min(100, amt)) / 100 * how;',
+        '    } catch (err3) { f = 0; }',
+        '    hidden = Math.max(hidden, f);',
+        '  }',
+        '  return 1 - hidden;',
+        '}',
+        // How much of a line a Range Selector selects, 0..1, from its Shape (1
+        // Square, 2 Ramp Up, 3 Ramp Down, 4 Triangle, 5 Round, 6 Smooth) over the
+        // range lo..hi (percent, may run past either end).
+        'function ab_selected(shape, lo, hi) {',
+        '  if (shape == 1 || shape < 1 || shape > 6) return (Math.max(0, Math.min(100, hi)) - Math.max(0, Math.min(100, lo))) / 100;',
+        '  var sum = 0, n = 50;',
+        '  for (var k = 0; k < n; k++) {',
+        '    var x = (k + 0.5) * 100 / n, u = hi > lo ? (x - lo) / (hi - lo) : (x < lo ? -1 : 2), v;',
+        '    if (shape == 2) v = Math.max(0, Math.min(1, u));',
+        '    else if (shape == 3) v = Math.max(0, Math.min(1, 1 - u));',
+        '    else if (u < 0 || u >= 1) v = 0;',
+        '    else if (shape == 4) v = 1 - Math.abs(2 * u - 1);',
+        '    else if (shape == 5) v = Math.sqrt(1 - (2 * u - 1) * (2 * u - 1));',
+        '    else v = 0.5 - 0.5 * Math.cos(2 * Math.PI * u);',
+        '    sum += v;',
+        '  }',
+        '  return sum / n;',
+        '}',
+        // ---- coming in or going out?
+        // Is the member in before its first move? Out if it isn't shown, or it's
+        // moving in as it appears; in if it never really goes anywhere, or its
+        // first big move hides it. Otherwise that move is ambiguous (coming in, or
+        // leaving?). Then, in turn: the reading where it always comes back to the
+        // same spot; the pose where it was when the box was made; the pose nearer the
+        // other layers; the one inside the frame; and last, a layer that sat still
+        // for a second or more was already in. Moves over before its in point (a
+        // trimmed head) don't count: it appears where they left it.
+        'function ab_startsIn(m, mv, H) {',
+        '  if (!ab_shownAt(m, m.lin)) return false;',
+        '  var tr = [], i;',
+        '  for (i = 0; i < mv.length; i++) if (mv[i].e > m.lin + AB_HALF && ab_trans(m, mv[i])) tr.push(mv[i]);',
+        '  if (!tr.length) return true;',
+        '  var first = tr[0], d;',
+        // Moving as it appears: coming in, unless it moves off its own home.
+        '  if (first.s <= m.lin + AB_HALF) return ab_leavesHome(m, ab_geom(m, first.s0), ab_geom(m, first.e));',
+        '  if (!ab_shownAt(m, first.e)) return true;',
+        // A reveal by an animator that doesn't hide what it selects: read as coming in.
+        '  if (first.reveal && !m.hide) return false;',
+        '  if (tr.length > 1) {',
+        '    var poses = [ab_geom(m, first.s0)], a = true, b = true, j;',
+        '    for (i = 0; i < tr.length; i++) poses.push(ab_geom(m, tr[i].e));',
+        '    for (i = 0; i < poses.length; i++) {',
+        '      for (j = i + 2; j < poses.length; j += 2) {',
+        '        if (ab_apart(ab_padded(poses[i]), poses[j])) {',
+        '          if (i % 2) b = false;',
+        '          else a = false;',
+        '        }',
+        '      }',
+        '    }',
+        '    if (a && !b) return true;',
+        '    if (b && !a) return false;',
+        '  }',
+        '  d = ab_moreIn(m, ab_geom(m, first.s0), ab_geom(m, first.e), H);',
+        '  if (d) return d < 0;',
+        '  return first.s - m.lin >= 1;',
+        '}',
+        // Is pose ge more in than pose gs (1), less in (-1), or can't tell (0)? By
+        // where the layer was when the box was made, then nearness to the other
+        // layers (H), then how much is inside the frame.
+        'function ab_moreIn(m, gs, ge, H) {',
+        '  var fs, fe;',
+        '  if (AB_HOME) {',
+        '    var own = ab_ownHome(m, gs, ge);',
+        '    fs = ab_onHome(gs, own);',
+        '    fe = ab_onHome(ge, own);',
+        '    if (fe - fs > 0.25) return own && ab_swap(ge, gs, own) ? -1 : 1;',
+        '    if (fs - fe > 0.25) return own && ab_swap(gs, ge, own) ? 1 : -1;',
+        '  }',
+        '  if (H) {',
+        '    fs = ab_gap(gs, H);',
+        '    fe = ab_gap(ge, H);',
+        '    if (fs - fe > 5) return 1;',
+        '    if (fe - fs > 5) return -1;',
+        '  }',
+        '  fs = ab_inFrame(gs);',
+        '  fe = ab_inFrame(ge);',
+        '  if (fe - fs > 0.25) return 1;',
+        '  if (fs - fe > 0.25) return -1;',
+        '  return 0;',
+        '}',
+        // The home written for this layer ([l, t, r, b, index, name]): the one with
+        // its name (its index tells apart layers of the same name), else the only
+        // one of its size (renamed, or a text layer whose text was edited). null:
+        // go by all of them. An index alone means nothing: layers move in the stack.
+        'function ab_ownHome(m, gs, ge) {',
+        '  var named = [], same = [], i, nm = m.L.name;',
+        '  var fits = function (h, g) {',
+        '    var w = g.r - g.l, ht = g.b - g.t;',
+        '    return Math.abs(h[2] - h[0] - w) <= 2 + 0.02 * w && Math.abs(h[3] - h[1] - ht) <= 2 + 0.02 * ht;',
+        '  };',
+        '  for (i = 0; i < AB_HOME.length; i++) if (AB_HOME[i].length > 5 && AB_HOME[i][5] === nm) named.push(AB_HOME[i]);',
+        '  if (named.length == 1) return named[0];',
+        '  for (i = 0; i < named.length; i++) if (named[i][4] == m.L.index) return named[i];',
+        '  var list = named.length ? named : AB_HOME;',
+        '  for (i = 0; i < list.length; i++) if (fits(list[i], gs) || fits(list[i], ge)) same.push(list[i]);',
+        '  if (same.length < 2) return same.length ? same[0] : null;',
+        // Several of its size: the one it sits on in either pose, if clearly so.
+        '  var best = null, top = 0, next = 0;',
+        '  for (i = 0; i < same.length; i++) {',
+        '    var o = Math.max(ab_onHome(gs, same[i]), ab_onHome(ge, same[i]));',
+        '    if (o > top) { next = top; top = o; best = same[i]; } else if (o > next) next = o;',
+        '  }',
+        '  return top >= 0.5 && top - next >= 0.1 ? best : null;',
+        '}',
+        // Moving as it appears, it was on screen on its own home when the box was
+        // made and moves off it: it was in, and is going.
+        'function ab_leavesHome(m, gs, ge) {',
+        '  if (!AB_HOME) return false;',
+        '  var own = ab_ownHome(m, gs, ge);',
+        '  if (!own || ab_inFrame({ l: own[0], t: own[1], r: own[2], b: own[3] }) < 0.5) return false;',
+        '  return ab_onHome(gs, own) >= 0.75 && ab_onHome(ge, own) <= 0.25 && !ab_swap(gs, ge, own);',
+        '}',
+        // The layer was at pose `was` when the box was made, but its other pose `to`
+        // is right where another layer was then, and `was` isn't: a swap, so `to`
+        // is the pose that's in (the box was made before or after the swap).
+        'function ab_swap(was, to, own) {',
+        '  var on = function (g) {',
+        '    var best = 0;',
+        '    for (var i = 0; i < AB_HOME.length; i++) {',
+        '      var h = AB_HOME[i];',
+        '      if (h === own) continue;',
+        '      var r = { l: h[0], t: h[1], r: h[2], b: h[3] };',
+        '      best = Math.max(best, ab_overlap(g, r) / Math.max(1e-9, Math.min(ab_area(g), ab_area(r))));',
+        '    }',
+        '    return best;',
+        '  };',
+        '  return on(to) >= 0.9 && on(was) < 0.9;',
+        '}',
+        // How much of a rect lies on its home (or, without one, where any of the
+        // layers were when the box was made).
+        'function ab_onHome(g, own) {',
+        '  var o = 0, list = own ? [own] : AB_HOME;',
+        '  for (var i = 0; i < list.length; i++) {',
+        '    var h = list[i];',
+        '    o += ab_overlap(g, { l: h[0], t: h[1], r: h[2], b: h[3] });',
+        '  }',
+        '  return Math.min(1, o / Math.max(1e-9, ab_area(g)));',
+        '}',
+        // Distance between two rects (0 when they touch or overlap).
+        'function ab_gap(a, b) {',
+        '  var dx = Math.max(0, a.l - b.r, b.l - a.r), dy = Math.max(0, a.t - b.b, b.t - a.b);',
+        '  return Math.sqrt(dx * dx + dy * dy);',
+        '}',
+        // How much of a box-space rect is inside the comp frame.
+        'function ab_inFrame(g) {',
+        '  var xs = [], ys = [], k;',
+        '  for (k = 0; k < 4; k++) {',
+        '    var c = AB_BOX.toComp([k % 2 ? g.r : g.l, k < 2 ? g.t : g.b], AB_T);',
+        '    xs.push(c[0]); ys.push(c[1]);',
+        '  }',
+        '  var f = { l: Math.min(xs[0], xs[1], xs[2], xs[3]), t: Math.min(ys[0], ys[1], ys[2], ys[3]), r: Math.max(xs[0], xs[1], xs[2], xs[3]), b: Math.max(ys[0], ys[1], ys[2], ys[3]) };',
+        '  return ab_overlap(f, { l: 0, t: 0, r: thisComp.width, b: thisComp.height }) / Math.max(1e-9, ab_area(f));',
+        '}',
+        // A move that takes the member somewhere else entirely (clear of where it
+        // was, padding included), shows or hides it, or reveals its text.
+        'function ab_trans(m, mv) {',
+        '  if (mv.trans !== undefined) return mv.trans;',
+        '  var ps = ab_shownAt(m, mv.s0), pe = ab_shownAt(m, mv.e);',
+        '  mv.trans = ps != pe || mv.reveal || ab_apart(ab_padded(ab_geom(m, mv.s0)), ab_geom(m, mv.e));',
+        '  return mv.trans;',
+        '}',
+        // Where a member sits once it's in: for the others' "is it in?" question.
+        'function ab_home(m, mv) {',
+        '  for (var i = 0; i < mv.length; i++) {',
+        '    if (mv[i].e <= m.lin + AB_HALF || !ab_trans(m, mv[i])) continue;',
+        '    if (mv[i].s <= m.lin + AB_HALF || !ab_shownAt(m, m.lin)) return ab_geom(m, mv[i].e);',
+        '    break;',
+        '  }',
+        '  return ab_geom(m, m.lin);',
+        '}',
+        // Automatic: in/out intervals [{ a, enter, b, leave }] and repositions.
+        // While a layer is in, a move that hides it, or clears where it was and
+        // takes it less in, takes it out. A move under way while it comes in (a
+        // fade shorter than its slide), or straight after (a second leg, an arc
+        // through a middle key), is the rest of the way in unless it goes less in.
+        // Its out point takes it out.
+        'function ab_auto(m, mv, H) {',
+        '  var tl = { segs: [], repos: [] }, cur = null, last = null, until = -1e9, rev = null, i;',
+        '  var open = function (s, ev, T) {',
+        '    cur = { a: s, enter: ev, b: 1e9, leave: null };',
+        '    tl.segs.push(cur);',
+        '    last = ab_geom(m, T);',
+        '    until = ev.e;',
+        '  };',
+        '  if (ab_startsIn(m, mv, H)) open(m.lin, ab_ev(m, 0, m.lin, null, m.lin), m.lin);',
+        '  for (i = 0; i < mv.length; i++) {',
+        '    var v = mv[i];',
+        '    if (v.e <= m.lin + AB_HALF || v.s >= m.lout) continue;',
+        '    if (!cur) {',
+        '      if (ab_trans(m, v) && ab_shownAt(m, v.e)) {',
+        '        var s = Math.max(m.lin, v.s);',
+        '        open(s, ab_ev(m, 0, s, v, v.e), v.e);',
+        '        until = Math.max(until, v.e);',
+        '        rev = v.reveal ? v.d : null;',
+        '      }',
+        '      continue;',
+        '    }',
+        '    var ge = ab_geom(m, v.e), dir = ab_moreIn(m, ab_geom(m, v.s0), ge, H);',
+        '    var more = v.s < until - AB_HALF || (v.s <= until + AB_HALF ? dir >= 0 : dir > 0);',
+        '    if (!ab_shownAt(m, v.e) || ab_unreveal(m, v, rev) || (!more && ab_apart(ab_padded(last), ge))) {',
+        // (Leaving the moment it's in: still in for that moment.)
+        '      cur.b = Math.max(v.s, cur.a + AB_HALF);',
+        '      cur.leave = v;',
+        '      cur = null;',
+        '      rev = null;',
+        '      continue;',
+        '    }',
+        '    if (more) until = Math.max(until, v.e);',
+        '    if (v.d || v.e - v.s < AB_HALF || v.txt) {',
+        '      tl.repos.push(ab_ev(m, 1, v.s, v, v.e));',
+        '      last = ge;',
+        '    }',
+        '  }',
+        '  if (cur && m.lout < AB_OUT - AB_HALF) cur.b = m.lout;',
+        '  return tl;',
+        '}',
+        // Without animators that hide text (then whether it shows tells), a reveal
+        // that runs back the way the layer's entrance revealed it takes it out.
+        'function ab_unreveal(m, v, rev) {',
+        '  if (!rev || m.hide || !v.reveal) return false;',
+        '  for (var i = 0; i < v.segs.length; i++) {',
+        '    var sg = v.segs[i];',
+        '    if (sg.P === rev.P && (sg.b - sg.a) * (rev.b - rev.a) < 0) return true;',
+        '  }',
+        '  return false;',
+        '}',
+        // Every member's suggested in/out intervals, going by its animation alone.
+        'function ab_analyse(members) {',
+        '  var homes = [], i, j;',
+        '  for (i = 0; i < members.length; i++) {',
+        '    var m = members[i];',
+        '    if (m.text) m.hide = ab_hiders(m.L);',
+        '    m.mv = ab_moves(m);',
+        '    m.live = m.box || m.dense || ab_live(m);',
+        '    homes.push(ab_home(m, m.mv));',
+        '  }',
+        '  for (i = 0; i < members.length; i++) {',
+        '    var H = null;',
+        '    for (j = 0; j < members.length; j++) {',
+        '      if (j == i) continue;',
+        '      var h = homes[j];',
+        '      H = H ? { l: Math.min(H.l, h.l), t: Math.min(H.t, h.t), r: Math.max(H.r, h.r), b: Math.max(H.b, h.b) } : h;',
+        '    }',
+        '    members[i].auto = members[i].live ? { segs: [{ a: members[i].lin, b: 1e9 }], repos: [] } : ab_auto(members[i], members[i].mv, H);',
+        '  }',
+        '}',
+        // Layer idx's suggested switches: [time, 1 on / 0 off], in order.
         'function ab_switchesOf(idx) {',
         '  var members = ab_members(), sw = [], i, j;',
-        '  ab_timelines(members);',
+        '  ab_analyse(members);',
         '  for (i = 0; i < members.length; i++) {',
-        '    if (members[i].L.index != idx) continue;',
-        '    var segs = members[i].tl.segs;',
+        '    if (members[i].i != idx) continue;',
+        '    var segs = members[i].auto.segs;',
         '    for (j = 0; j < segs.length; j++) {',
         '      sw.push([segs[j].a, 1]);',
         '      if (segs[j].b < 1e8) sw.push([segs[j].b, 0]);',
         '    }',
         '  }',
         '  return sw;',
+        '}',
+        // What Auto Keys writes, for every layer: "index:time,1;time,0|index:...".
+        'function ab_suggest() {',
+        '  var members = ab_members(), out = [], i, j;',
+        '  ab_analyse(members);',
+        '  for (i = 0; i < members.length; i++) {',
+        '    var segs = members[i].auto.segs, sw = [];',
+        '    for (j = 0; j < segs.length; j++) {',
+        '      sw.push(segs[j].a + ",1");',
+        '      if (segs[j].b < 1e8) sw.push(segs[j].b + ",0");',
+        '    }',
+        '    out.push(members[i].i + ":" + sw.join(";"));',
+        '  }',
+        '  return out.join("|");',
         '}'
     ].join("\n");
 
@@ -1437,12 +1379,12 @@
         return out;
     }
 
-    // A temporary expression on the box that reports one member's in/out
-    // switches: [time, 1 = in / 0 = out] number k, or [-1, -1].
-    function buildSwitchProbe(memberIndex, k, home) {
-        return "var AB_BOX = thisLayer;\n" + homeLine(home) + "\n" + ENGINE + "\n" +
-            "var ab_sw = ab_switchesOf(" + memberIndex + ");\n" +
-            "ab_sw.length > " + k + " ? ab_sw[" + k + "] : [-1, -1];";
+    // Auto Keys' probe: an expression (for a temporary text layer's Source
+    // Text) that returns what it suggests for each layer of box number
+    // boxIndex, as "index:time,1;time,0|index:...".
+    function buildAutoKeysProbe(boxIndex, home) {
+        return "var AB_BOX = thisComp.layer(" + boxIndex + ");\n" + homeLine(home) + "\n" + ENGINE + "\n" + ANALYSIS + "\n" +
+            "ab_suggest();";
     }
 
     // Gradient Start / End Point: the native value is a percentage of the box,
@@ -1567,6 +1509,18 @@
         return e.indexOf("AB_M.push(") >= 0 || e.indexOf("AB_MODE") >= 0;
     }
 
+    // A box this version made: its rect runs this engine (its layers are the
+    // ones on its list).
+    function isCurrentBox(layer) {
+        return isBox(layer) && rigParts(layer).size.expression.indexOf("function ab_list(") >= 0;
+    }
+
+    // A box made by an older AutoBox (1.x, 2.x or 3.0): its layers are the
+    // ones parented to it. Apply to Box converts it.
+    function isOutdated(layer) {
+        return isBox(layer) && !isCurrentBox(layer);
+    }
+
     function isLegacyBox(box) {
         return rigParts(box).size.expression.indexOf("AB_M.push(") >= 0;
     }
@@ -1617,7 +1571,8 @@
         return false;
     }
 
-    // The nearest box above this layer in its parent chain, or null.
+    // The nearest box above this layer in its parent chain, or null: how
+    // boxes before 3.1 knew their layers.
     function ownerBox(layer) {
         for (var p = layer.parent; p; p = p.parent) {
             if (isBox(p)) return p;
@@ -1629,15 +1584,85 @@
         return !!a && !!b && a.index == b.index;
     }
 
-    // Layers in the box: everything whose nearest box ancestor is `box`
+    // Layers in an older box: everything whose nearest box ancestor is `box`
     // (layers inside a nested box belong to that box instead).
-    function boxMembers(comp, box) {
+    function parentMembers(comp, box) {
         var out = [];
         for (var i = 1; i <= comp.numLayers; i++) {
             var layer = comp.layer(i);
             if (layer.index != box.index && !isOldStrokeLayer(layer) && sameLayer(ownerBox(layer), box)) out.push(layer);
         }
         return out;
+    }
+
+    // The box's layers: its list, or for an older box, its parenting.
+    function boxMembers(comp, box) {
+        return isCurrentBox(box) ? listOf(box) : parentMembers(comp, box);
+    }
+
+    // The box's Layer controls (its list), in order.
+    function listControls(box) {
+        var fx = box.property("ADBE Effect Parade"), out = [];
+        for (var i = 1; i <= fx.numProperties; i++) {
+            if (fx.property(i).matchName == LIST_MATCH) out.push(fx.property(i));
+        }
+        return out;
+    }
+
+    // The layers on the box's list, in order (a control set to None, or to a
+    // deleted layer, is skipped).
+    function listOf(box) {
+        var comp = box.containingComp, controls = listControls(box), out = [];
+        for (var i = 0; i < controls.length; i++) {
+            var n = controls[i].property(1).value;
+            if (n >= 1 && n <= comp.numLayers && n != box.index && !containsLayer(out, comp.layer(n))) out.push(comp.layer(n));
+        }
+        return out;
+    }
+
+    // Put layers on the box's list ("Layer 1", "Layer 2"...).
+    function addToList(box, layers) {
+        var fx = box.property("ADBE Effect Parade"), have = listOf(box), n = 1;
+        for (var i = 0; i < layers.length; i++) {
+            if (containsLayer(have, layers[i])) continue;
+            while (findControl(box, LIST_NAME + n)) n++;
+            fx.addProperty(LIST_MATCH).name = LIST_NAME + n;
+            fx.property(LIST_NAME + n).property(1).setValue(layers[i].index);
+            have.push(layers[i]);
+        }
+    }
+
+    // Take a layer off the box's list.
+    function removeFromList(box, layer) {
+        for (var guard = 0; guard < 100; guard++) {
+            var controls = listControls(box), hit = null;
+            for (var i = 0; i < controls.length && !hit; i++) {
+                if (controls[i].property(1).value == layer.index) hit = controls[i];
+            }
+            if (!hit) return;
+            hit.remove();
+        }
+    }
+
+    // The boxes (this version's) whose list has `layer`.
+    function boxesOf(comp, layer) {
+        var out = [];
+        for (var i = 1; i <= comp.numLayers; i++) {
+            var b = comp.layer(i);
+            if (b.index != layer.index && isCurrentBox(b) && containsLayer(listOf(b), layer)) out.push(b);
+        }
+        return out;
+    }
+
+    // Whether `box` is on `layer`'s list, or on the list of a box on it (a
+    // box can't hold a box that holds it).
+    function holds(layer, box, depth) {
+        if (!isCurrentBox(layer) || (depth || 0) > 20) return false;
+        var list = listOf(layer);
+        for (var i = 0; i < list.length; i++) {
+            if (sameLayer(list[i], box) || holds(list[i], box, (depth || 0) + 1)) return true;
+        }
+        return false;
     }
 
     // Layers parented straight to the box.
@@ -1648,6 +1673,132 @@
             if (sameLayer(layer.parent, box) && isUsable(layer) && !isOldStrokeLayer(layer)) out.push(layer);
         }
         return out;
+    }
+
+    // ------------------------------------------------------------------
+    // In Box switches
+    // ------------------------------------------------------------------
+    // The layer's In Box switch (its checkbox), or null.
+    function switchOf(layer) {
+        var e = findControl(layer, IN_BOX);
+        return e && e.matchName == CONTROL_MATCH.checkbox ? e.property(1) : null;
+    }
+
+    // Give a layer its switch, on. AutoBox 3.0's In Box menu (1 Auto, 2 In,
+    // 3 Out, 4 Skip) becomes one with the same keys: In and Auto on, Out and
+    // Skip off.
+    function ensureSwitch(layer) {
+        if (switchOf(layer) || layer.locked) return;
+        var fx = layer.property("ADBE Effect Parade"), old = findControl(layer, IN_BOX), keys = [], v0 = 1, i;
+        var on = function (mode) { return Math.round(mode) <= 2 ? 1 : 0; };
+        if (old) {
+            var menu = old.property(1);
+            for (i = 1; i <= menu.numKeys; i++) keys.push([menu.keyTime(i), on(menu.keyValue(i))]);
+            v0 = on(menu.numKeys ? menu.keyValue(1) : menu.value);
+            old.remove();
+        }
+        fx.addProperty(CONTROL_MATCH.checkbox).name = IN_BOX;
+        var sw = switchOf(layer);
+        if (keys.length) {
+            for (i = 0; i < keys.length; i++) sw.setValueAtTime(keys[i][0], keys[i][1]);
+        } else if (!v0) {
+            sw.setValue(0);
+        } else {
+            sw.setValue(1);
+        }
+    }
+
+    // A layer's switch goes once it's in no box.
+    function dropSwitch(comp, layer) {
+        if (boxesOf(comp, layer).length || layer.locked) return;
+        var e = findControl(layer, IN_BOX);
+        if (e) e.remove();
+    }
+
+    // Key the layer's switch at time t. The first key also holds what it was
+    // until then (from the layer's in point).
+    function setSwitchAt(layer, on, t) {
+        ensureSwitch(layer);
+        var sw = switchOf(layer), v = on ? 1 : 0;
+        if (!sw.numKeys) {
+            if (Math.round(sw.value) == v) return;
+            var lin = Math.min(layer.inPoint, layer.outPoint);
+            if (t <= lin + layer.containingComp.frameDuration / 2) {
+                sw.setValue(v);
+                return;
+            }
+            sw.setValueAtTime(lin, sw.value);
+        }
+        sw.setValueAtTime(t, v);
+    }
+
+    // Whether the layer counts at time t (its switch; no switch: on).
+    function switchedOn(layer, t) {
+        var sw = switchOf(layer);
+        return !sw || sw.valueAtTime(t, false) > 0;
+    }
+
+    // What Auto Keys reads from the animation of the box's layers:
+    // { layer index: [[time, 1 on / 0 off], ...] }. One evaluation of the
+    // analysis, in a temporary text layer's Source Text.
+    function suggestSwitches(comp, box) {
+        var home = homeOf(rigParts(box).size.expression), out = {}, i, j, text = "", error = "";
+        var sel = comp.selectedLayers, temp = comp.layers.addText("");
+        try {
+            // At the bottom of the stack, so no layer's index shifts meanwhile.
+            temp.moveAfter(comp.layer(comp.numLayers));
+            var st = temp.property("ADBE Text Properties").property("ADBE Text Document");
+            setExpression(st, buildAutoKeysProbe(box.index, home));
+            try { text = String(st.valueAtTime(comp.time, false).text); } catch (err) { text = ""; }
+            error = st.expressionError;
+        } finally {
+            temp.remove();
+            for (i = 0; i < sel.length; i++) {
+                try { sel[i].selected = true; } catch (err2) {}
+            }
+        }
+        if (error) throw new Error("Auto Keys could not read the animation: " + error);
+        var layers = text ? text.split("|") : [];
+        for (i = 0; i < layers.length; i++) {
+            var parts = layers[i].split(":"), sw = [], pairs = parts[1] ? parts[1].split(";") : [];
+            for (j = 0; j < pairs.length; j++) {
+                var p = pairs[j].split(",");
+                if (p.length == 2) sw.push([parseFloat(p[0]), parseInt(p[1], 10)]);
+            }
+            out[parseInt(parts[0], 10)] = sw;
+        }
+        return out;
+    }
+
+    // Auto Keys: key the switches of `layers` (on the box's list) from their
+    // animation, replacing their keys (only those without keys, if
+    // `unkeyedOnly`). Returns the names of the layers that got keys.
+    function autoKeys(comp, box, layers, unkeyedOnly) {
+        var todo = [], keyed = [], i, j;
+        for (i = 0; i < layers.length; i++) {
+            var layer = layers[i], sw = switchOf(layer);
+            if (layer.locked || isBox(layer) || (unkeyedOnly && sw && sw.numKeys)) continue;
+            todo.push(layer);
+        }
+        if (!todo.length) return keyed;
+        var suggested = suggestSwitches(comp, box);
+        for (i = 0; i < todo.length; i++) {
+            var L = todo[i], lin = Math.min(L.inPoint, L.outPoint), half = comp.frameDuration / 2;
+            var plan = suggested[L.index] || [[lin, 1]];
+            ensureSwitch(L);
+            var p = switchOf(L);
+            while (p.numKeys) p.removeKey(1);
+            // In for its whole life, or never: no keys.
+            if (!plan.length || (plan.length == 1 && plan[0][1] == 1 && plan[0][0] <= lin + half)) {
+                p.setValue(plan.length ? 1 : 0);
+                if (!plan.length) keyed.push(L.name);
+                continue;
+            }
+            if (plan[0][0] > lin + half) p.setValueAtTime(lin, 0);
+            for (j = 0; j < plan.length; j++) p.setValueAtTime(Math.max(lin, plan[j][0]), plan[j][1]);
+            keyed.push(L.name);
+        }
+        return keyed;
     }
 
     function containsLayer(list, layer) {
@@ -2045,8 +2196,9 @@
                 skipped.push(layer.name + " — layer is locked");
                 continue;
             }
-            if (box && isAncestor(layer, box)) {
-                skipped.push(layer.name + " — it contains " + box.name);
+            if (box && isCurrentBox(box) && containsLayer(listOf(box), layer)) continue;
+            if (box && holds(layer, box)) {
+                skipped.push(layer.name + " — it holds " + box.name);
                 continue;
             }
             out.push(layer);
@@ -2073,21 +2225,6 @@
         return p || null;
     }
 
-    // Parent links that boxing `layers` would replace (other than `keep`).
-    function linksToCut(layers, keep) {
-        var out = [];
-        for (var i = 0; i < layers.length; i++) {
-            var p = layers[i].parent;
-            if (p && !sameLayer(p, keep)) out.push(layers[i].name + " (parented to " + p.name + ")");
-        }
-        return out;
-    }
-
-    function confirmCut(cut) {
-        return !cut.length || confirm("These layers are parented to other layers. Boxing them replaces those links:\n\n" +
-            cut.join("\n") + "\n\nContinue?", false, SCRIPT_NAME);
-    }
-
     // Replace a position that an AutoBox 1.x/2.x layout expression drives with
     // what it shows over the layer's time: nothing when it passed the value
     // through, a static value when it never changes, otherwise keyframes.
@@ -2097,26 +2234,6 @@
         var props = positionProps(layer);
         for (var i = 0; i < props.length; i++) {
             if (isRigExpression(props[i])) bakeProperty(comp, props[i], layerTimeRange(comp, layer));
-        }
-    }
-
-    // Parent the top-level layers to the box (the rest ride along). A layer
-    // leaving another box takes that box off as its matte, and its riders'
-    // (not when the new box sits inside the old one: it's still in it).
-    function adopt(comp, box, layers) {
-        var top = topLevel(layers), moving = [], i, j;
-        for (i = 0; i < top.length; i++) {
-            if (!sameLayer(top[i].parent, box)) moving.push(top[i]);
-        }
-        for (i = 0; i < moving.length; i++) freeze(comp, moving[i]);
-        for (i = 0; i < moving.length; i++) {
-            var old = ownerBox(moving[i]);
-            if (old && !isAncestor(old, box)) {
-                for (j = 1; j <= comp.numLayers; j++) {
-                    if (isAncestor(moving[i], comp.layer(j))) unmatte(comp.layer(j), old);
-                }
-            }
-            moving[i].parent = box;
         }
     }
 
@@ -2343,6 +2460,40 @@
         });
     }
 
+    // An AutoBox 3.0 box: its layers (by parenting) go on its list, and
+    // their In Box menus become switches. Where 3.0 read the animation
+    // (Auto), Auto Keys keys the switch, so the box moves as it did.
+    function convertV30(comp, box) {
+        var result = { name: box.name, moved: [], left: [], notes: [] }, all = parentMembers(comp, box);
+        var members = [], auto = [], smart = findControl(box, "Smart Animate"), i;
+        var follow = smart && smart.property(1).valueAtTime(box.inPoint, false) <= 0 ? 1 : 0;
+        for (i = 0; i < all.length; i++) {
+            var L = all[i], menu = findControl(L, IN_BOX), mode = menu && menu.matchName == CONTROL_MATCH.dropdown ? menu.property(1) : null;
+            if (!isUsable(L)) continue;
+            // Skip: 3.0 left it out (its layers counted; they're on the list).
+            if (mode && !mode.numKeys && Math.round(mode.value) == 4) continue;
+            members.push(L);
+            if (!mode || (!mode.numKeys && Math.round(mode.value) == 1)) auto.push(L);
+        }
+        return unlocked([box].concat(members), function () {
+            for (i = 0; i < V30_CONTROLS.length; i++) {
+                var old = findControl(box, V30_CONTROLS[i]);
+                if (old) old.remove();
+            }
+            ensureControls(box, DEFAULTS, comp.time);
+            findControl(box, "Follow Every Frame").property(1).setValue(follow);
+            addToList(box, members);
+            for (i = 0; i < members.length; i++) ensureSwitch(members[i]);
+            rigBox(box);
+            if (!follow) {
+                var keyed = autoKeys(comp, box, auto, false);
+                if (keyed.length) result.notes.push("In Box keyed from the animation of " + keyed.join(", "));
+            }
+            result.notes.push("its layers are now listed in its Effect Controls; parenting no longer decides what's in it");
+            return result;
+        });
+    }
+
     function convertUnlocked(comp, box, adoptOutside, s, result) {
         var t = comp.time, i;
         // Members: 1.x tracked them by name, 2.x laid them out with expressions.
@@ -2381,28 +2532,36 @@
             if (effect) effect.remove();
         }
         ensureControls(box, DEFAULTS, t);
-        var layers = boxMembers(comp, box);
+        var layers = [], all = parentMembers(comp, box);
+        for (i = 0; i < all.length; i++) {
+            if (isUsable(all[i])) layers.push(all[i]);
+        }
+        addToList(box, layers);
+        for (i = 0; i < layers.length; i++) ensureSwitch(layers[i]);
         rigBox(box, homesOf(comp, box, layers));
     }
 
-    // Ask before converting old boxes. Returns, for each of `boxes` (by
-    // position: converting removes layers, so indexes shift), null (don't
-    // convert, or not old) or { adoptOutside }.
+    // Ask before converting boxes made by an older AutoBox. Returns, for each
+    // of `boxes` (by position: converting removes layers, so indexes shift),
+    // null (don't convert, or not old) or { adoptOutside }.
     function askConvert(comp, boxes) {
-        var old = [], names = [], at = [], answers = [], i;
+        var old = [], names = [], at = [], answers = [], legacy = false, i;
         for (i = 0; i < boxes.length; i++) {
             answers.push(null);
-            if (isOldBox(boxes[i])) {
+            if (isOutdated(boxes[i])) {
                 old.push(boxes[i]);
                 at.push(i);
                 names.push(boxes[i].name);
+                if (isOldBox(boxes[i])) legacy = true;
             }
         }
         if (!old.length) return answers;
         var ok = confirm(names.join(", ") + (old.length > 1 ? " were" : " was") + " made with an older AutoBox. " +
-            "Convert to AutoBox " + VERSION + "?\n\nThe layers in it lose their AutoBox expressions and stay where they are " +
-            "(a stack becomes plain layers). Its fill and stroke become native shape properties in its Contents; " +
-            "gradient colors go back to white and black.", false, SCRIPT_NAME);
+            "Convert to AutoBox " + VERSION + "?\n\nIts layers get listed in its Effect Controls (parenting no longer decides " +
+            "what's in it) and an In Box switch you can keyframe" +
+            (legacy ? ". They lose their AutoBox expressions and stay where they are (a stack becomes plain layers). " +
+                "Its fill and stroke become native shape properties in its Contents; gradient colors go back to white and black." :
+                ", keyed from their animation where AutoBox read it before."), false, SCRIPT_NAME);
         for (i = 0; i < old.length; i++) {
             if (!ok) continue;
             var cuts = isLegacyBox(old[i]) ? legacyCuts(comp, old[i]) : [];
@@ -2413,6 +2572,11 @@
             };
         }
         return answers;
+    }
+
+    // Convert a box made by an older AutoBox (see askConvert).
+    function convertAny(comp, box, answer) {
+        return isOldBox(box) ? convertBox(comp, box, answer.adoptOutside) : convertV30(comp, box);
     }
 
     function reportConversions(converted, more) {
@@ -2439,18 +2603,17 @@
         }
         var members = pickMembers(comp.selectedLayers, null);
         if (!members.length) return;
-        // Layers that share a parent (a controller null, or the box they're
-        // in) keep it: the new box is parented to it instead.
-        var top = topLevel(members), outer = sharedParent(top);
-        if (outer && isOldBox(outer)) {
+        // Layers that all ride one parent (a controller null): the box rides
+        // it too, so it turns and scales with them. Their parenting stays.
+        var outer = sharedParent(topLevel(members));
+        if (outer && isOutdated(outer)) {
             alert(outer.name + " was made with an older AutoBox. Select it and click Apply to Box to convert it, then try again.", SCRIPT_NAME);
             return;
         }
-        if (!confirmCut(linksToCut(top, outer))) return;
 
         app.beginUndoGroup("AutoBox: Create Box");
         try {
-            var box = comp.layers.addShape();
+            var box = comp.layers.addShape(), i;
             box.name = uniqueBoxName(comp, box);
             // The box morphs on its layers' curves; motion blur would only
             // multiply the work its expressions do.
@@ -2464,33 +2627,41 @@
             if (outer) box.setParentWithJump(outer);
             tr = box.property("ADBE Transform Group");
             tr.property("ADBE Position").setValue(anchorPoint(measure(comp, box, members, outer), s));
-            // Inside another box: sit above it so the new box shows.
-            if (outer && isBox(outer) && box.index > outer.index) box.moveBefore(outer);
 
             addControls(box, s, comp.time);
+            addToList(box, members);
             buildShape(box);
             rigBox(box, homesOf(comp, box, members));
-            adopt(comp, box, members);
-            skipCarriers(comp, box);
+            for (i = 0; i < members.length; i++) ensureSwitch(members[i]);
             paintBox(box, s);
+            var keyed = autoKeys(comp, box, members, true);
 
             deselectAll(comp);
             box.selected = true;
             checkRig(comp, box);
+            if (keyed.length) return "ok:In Box keyed from the animation of " + keyed.join(", ") + ".";
         } finally {
             app.endUndoGroup();
         }
     }
 
     // Boxes the current selection points at: selected box layers, plus the
-    // boxes of any selected members.
-    function selectedBoxes(comp) {
-        var sel = comp.selectedLayers, out = [];
-        for (var i = 0; i < sel.length; i++) {
-            var box = isBox(sel[i]) ? sel[i] : ownerBox(sel[i]);
-            if (box && !containsLayer(out, box)) out.push(box);
+    // boxes of any selected layers (by their list, or for an older box, by
+    // parenting).
+    function selectedBoxes(comp, quiet) {
+        var sel = comp.selectedLayers, out = [], i, j;
+        var take = function (box) { if (box && !containsLayer(out, box)) out.push(box); };
+        for (i = 0; i < sel.length; i++) {
+            if (isBox(sel[i])) {
+                take(sel[i]);
+                continue;
+            }
+            var boxes = boxesOf(comp, sel[i]);
+            for (j = 0; j < boxes.length; j++) take(boxes[j]);
+            var owner = ownerBox(sel[i]);
+            if (owner && isOutdated(owner)) take(owner);
         }
-        if (!out.length) alert("Select a box layer (or one of its layers) first.", SCRIPT_NAME);
+        if (!out.length && !quiet) alert("Select a box layer (or one of its layers) first.", SCRIPT_NAME);
         return out;
     }
 
@@ -2498,7 +2669,7 @@
         var comp = activeComp();
         if (!comp) return;
         var sel = comp.selectedLayers, box = null, i;
-        // The outermost box sits lowest in the stack, so prefer the lowest one.
+        // A box sits below its layers, so prefer the lowest selected one.
         for (i = 0; i < sel.length; i++) {
             if (isBox(sel[i]) && (!box || sel[i].index > box.index)) box = sel[i];
         }
@@ -2512,17 +2683,15 @@
         }
         var added = pickMembers(sel, box);
         if (!added.length) return;
-        if (!confirmCut(linksToCut(topLevel(added), box))) return;
-        var answers = askConvert(comp, [box]), oldBox = isOldBox(box);
-        if (oldBox && !answers[0]) return;
+        var answers = askConvert(comp, [box]);
+        if (isOutdated(box) && !answers[0]) return;
 
         app.beginUndoGroup("AutoBox: Add to Box");
         try {
-            var converted = answers[0] ? convertBox(comp, box, answers[0].adoptOutside) : null;
+            var converted = answers[0] ? convertAny(comp, box, answers[0]) : null;
             var old = homeOf(rigParts(box).size.expression) || [], home = [];
-            adopt(comp, box, added);
-            var members = directMembers(comp, box);
-            var lowest = lowestLayer(members.concat(added));
+            addToList(box, added);
+            var members = listOf(box), lowest = lowestLayer(members);
             if (lowest.index > box.index) box.moveAfter(lowest);
             // Homes once the stack is settled; a layer added again gets a new one.
             for (i = 0; i < old.length; i++) {
@@ -2533,11 +2702,13 @@
                 if (!again) home.push(old[i]);
             }
             home = home.concat(homesOf(comp, box, added));
-            fitTiming(box, members.concat(added), true);
+            fitTiming(box, members, true);
             rigBox(box, home);
-            skipCarriers(comp, box);
+            for (i = 0; i < added.length; i++) ensureSwitch(added[i]);
+            var keyed = autoKeys(comp, box, added, true);
             checkRig(comp, box);
             if (converted) reportConversions([converted]);
+            if (keyed.length) return "ok:In Box keyed from the animation of " + keyed.join(", ") + ".";
         } finally {
             app.endUndoGroup();
         }
@@ -2546,53 +2717,82 @@
     function removeFromBox() {
         var comp = activeComp();
         if (!comp) return;
-        var sel = comp.selectedLayers, picked = [], owners = [], locked = [], i, j;
+        var sel = comp.selectedLayers, targets = [], picked = [], from = [], legacy = [], owners = [], locked = [], i, j;
+        // Boxes selected along with their layers: take the layers off those
+        // boxes only; otherwise off every box that lists them.
         for (i = 0; i < sel.length; i++) {
-            if (isOldStrokeLayer(sel[i])) continue;
-            var owner = ownerBox(sel[i]);
-            if (!owner && !hasRigExpression(sel[i])) continue;
-            if (sel[i].locked) {
-                locked.push(sel[i].name);
+            if (isCurrentBox(sel[i])) targets.push(sel[i]);
+        }
+        for (i = 0; i < sel.length; i++) {
+            var layer = sel[i], boxes = [];
+            if (isOldStrokeLayer(layer)) continue;
+            for (j = 0; j < targets.length; j++) {
+                if (containsLayer(listOf(targets[j]), layer)) boxes.push(targets[j]);
+            }
+            if (!boxes.length && !containsLayer(targets, layer)) boxes = boxesOf(comp, layer);
+            var owner = ownerBox(layer);
+            var old = owner && isOutdated(owner) ? owner : null;
+            if (!boxes.length && !old && !hasRigExpression(layer)) continue;
+            if (layer.locked) {
+                locked.push(layer.name);
                 continue;
             }
-            picked.push(sel[i]);
-            owners.push(owner);
+            if (boxes.length) {
+                picked.push(layer);
+                from.push(boxes);
+            } else {
+                legacy.push(layer);
+                owners.push(old);
+            }
         }
-        if (!picked.length) {
+        if (!picked.length && !legacy.length) {
             alert(locked.length ? "Skipped (locked): " + locked.join(", ") : "Select the layers you want to take out of their box.", SCRIPT_NAME);
             return;
         }
 
         app.beginUndoGroup("AutoBox: Remove from Box");
         try {
-            // Layers of an old (2.x) stack carry layout expressions: bake them
-            // all first, since unparenting one changes the layout of the others.
-            for (i = 0; i < picked.length; i++) releaseMember(comp, picked[i]);
-            // A 1.x member can carry a stale AutoBox expression while parented to
-            // something else (a controller null): keep that link. Out of its
-            // box, a layer keeps whatever the box was in (an outer box, a
-            // controller null), and stays where it is.
-            var dest = [];
-            for (i = 0; i < picked.length; i++) dest.push(owners[i] ? owners[i].parent : null);
+            // Off the list (the layer stays where it is, parented as it was), and
+            // its box can't be its matte any more.
             for (i = 0; i < picked.length; i++) {
-                if (!owners[i]) continue;
-                // Leaving with a picked parent (a controller null): it stays on it.
-                var carried = false;
-                for (var up = picked[i].parent; up && !sameLayer(up, owners[i]); up = up.parent) {
-                    if (containsLayer(picked, up)) carried = true;
+                for (j = 0; j < from[i].length; j++) {
+                    removeFromList(from[i][j], picked[i]);
+                    unmatte(picked[i], from[i][j]);
                 }
-                if (carried) continue;
-                var riders = [];
-                for (j = 1; j <= comp.numLayers; j++) {
-                    if (isAncestor(picked[i], comp.layer(j))) riders.push(comp.layer(j));
-                }
-                picked[i].parent = dest[i];
-                // Its box can't be its matte any more.
-                for (j = 0; j < riders.length; j++) unmatte(riders[j], owners[i]);
+                dropSwitch(comp, picked[i]);
             }
+            removeLegacy(comp, legacy, owners);
             if (locked.length) alert("Skipped (locked): " + locked.join(", "), SCRIPT_NAME);
         } finally {
             app.endUndoGroup();
+        }
+    }
+
+    // Remove from a box made by an older AutoBox (by parenting): out of its
+    // box, a layer keeps whatever the box was in (an outer box, a controller
+    // null), and stays where it is.
+    function removeLegacy(comp, picked, owners) {
+        var i, j, dest = [];
+        // Layers of an old (2.x) stack carry layout expressions: bake them
+        // all first, since unparenting one changes the layout of the others.
+        for (i = 0; i < picked.length; i++) releaseMember(comp, picked[i]);
+        for (i = 0; i < picked.length; i++) dest.push(owners[i] ? owners[i].parent : null);
+        for (i = 0; i < picked.length; i++) {
+            // A 1.x member can carry a stale AutoBox expression while parented
+            // to something else (a controller null): keep that link.
+            if (!owners[i]) continue;
+            // Leaving with a picked parent (a controller null): it stays on it.
+            var carried = false;
+            for (var up = picked[i].parent; up && !sameLayer(up, owners[i]); up = up.parent) {
+                if (containsLayer(picked, up)) carried = true;
+            }
+            if (carried) continue;
+            var riders = [];
+            for (j = 1; j <= comp.numLayers; j++) {
+                if (isAncestor(picked[i], comp.layer(j))) riders.push(comp.layer(j));
+            }
+            picked[i].parent = dest[i];
+            for (j = 0; j < riders.length; j++) unmatte(riders[j], owners[i]);
         }
     }
 
@@ -2619,22 +2819,23 @@
     function applySettings(s) {
         var comp = activeComp();
         if (!comp) return;
-        var boxes = selectedBoxes(comp), converted = [], old = [], i;
+        var boxes = selectedBoxes(comp), converted = [], old = [], i, j;
         if (!boxes.length) return;
         boxes = skipLocked(boxes);
         if (!boxes.length) return;
         var answers = askConvert(comp, boxes);
-        for (i = 0; i < boxes.length; i++) old.push(isOldBox(boxes[i]));
+        for (i = 0; i < boxes.length; i++) old.push(isOutdated(boxes[i]));
         app.beginUndoGroup("AutoBox: Apply Settings");
         try {
             for (i = 0; i < boxes.length; i++) {
                 if (old[i]) {
-                    if (answers[i]) converted.push(convertBox(comp, boxes[i], answers[i].adoptOutside));
+                    if (answers[i]) converted.push(convertAny(comp, boxes[i], answers[i]));
                     continue;
                 }
                 setControls(boxes[i], s, comp.time, true);
                 rigBox(boxes[i]);
-                skipCarriers(comp, boxes[i]);
+                var members = listOf(boxes[i]);
+                for (j = 0; j < members.length; j++) ensureSwitch(members[j]);
                 paintBox(boxes[i], s);
                 checkRig(comp, boxes[i]);
             }
@@ -2667,7 +2868,7 @@
         boxes = skipLocked(boxes);
         if (!boxes.length) return;
         for (i = 0; i < boxes.length; i++) {
-            if (isOldBox(boxes[i])) {
+            if (isOutdated(boxes[i])) {
                 alert(boxes[i].name + " was made with an older AutoBox. Click Apply to Box to convert it first.", SCRIPT_NAME);
                 return;
             }
@@ -2757,56 +2958,160 @@
         var fx = box.property("ADBE Effect Parade"), names = {};
         for (i = 0; i < CONTROLS.length; i++) names[CONTROLS[i].name] = true;
         for (i = 1; i <= fx.numProperties; i++) {
-            if (!names[fx.property(i).name]) out.push(box.name + ": the " + fx.property(i).name + " effect");
+            if (!names[fx.property(i).name] && fx.property(i).matchName != LIST_MATCH) out.push(box.name + ": the " + fx.property(i).name + " effect");
         }
         return out;
     }
 
-    // The In Box menu: Auto lets AutoBox decide, In / Out override it (key
-    // them to say when), Skip leaves the layer out but not its children.
-    function addInBoxMenu(layer, value) {
-        var fx = layer.property("ADBE Effect Parade");
-        var effect = addDropdown(fx, IN_BOX_ITEMS);
-        effect.name = IN_BOX;
-        if (value != 1) fx.property(IN_BOX).property(1).setValue(value);
-    }
-
-    // Nulls and adjustment layers in a box only carry their children.
-    function skipCarriers(comp, box) {
-        var members = boxMembers(comp, box);
-        for (var i = 0; i < members.length; i++) {
-            var layer = members[i];
-            if ((layer.nullLayer || layer.adjustmentLayer || layer.guideLayer) && !layer.locked && !findControl(layer, IN_BOX)) {
-                try { addInBoxMenu(layer, 4); } catch (err) {}
-            }
-        }
-    }
-
-    function addInBoxToggles() {
-        var comp = activeComp();
-        if (!comp) return;
+    // The selected layers that are on a box's list (and not locked).
+    function switchable(comp) {
         var sel = comp.selectedLayers, picked = [], skipped = [], i;
         for (i = 0; i < sel.length; i++) {
-            var layer = sel[i], box = ownerBox(layer);
-            if (!box || isOldStrokeLayer(layer)) continue;
-            if (isOldBox(box)) skipped.push(layer.name + " — its box was made with an older AutoBox (Apply to Box converts it)");
-            else if (isBox(layer)) skipped.push(layer.name + " — it's a box: add In Box to the layers in it");
-            else if (findControl(layer, IN_BOX)) skipped.push(layer.name + " — it already has In Box");
-            else if (layer.locked) skipped.push(layer.name + " — layer is locked");
+            var layer = sel[i];
+            if (!boxesOf(comp, layer).length) {
+                var owner = ownerBox(layer);
+                if (owner && isOutdated(owner)) skipped.push(layer.name + " — its box was made with an older AutoBox (Apply to Box converts it)");
+                else if (!isBox(layer)) skipped.push(layer.name + " — it isn't in a box");
+                continue;
+            }
+            if (layer.locked) skipped.push(layer.name + " — layer is locked");
             else picked.push(layer);
         }
         if (!picked.length) {
-            alert(skipped.length ? "Skipped:\n" + skipped.join("\n") : "Select layers inside a box first.", SCRIPT_NAME);
-            return;
+            alert(skipped.length ? "Skipped:\n" + skipped.join("\n") : "Select layers in a box first.", SCRIPT_NAME);
+            return null;
         }
+        if (skipped.length) alert("Skipped:\n" + skipped.join("\n"), SCRIPT_NAME);
+        return picked;
+    }
 
-        app.beginUndoGroup("AutoBox: In Box");
+    // Key the selected layers' In Box switch on (or off) at the current time.
+    function switchSelected(on) {
+        var comp = activeComp();
+        if (!comp) return;
+        var picked = switchable(comp), i;
+        if (!picked) return;
+        app.beginUndoGroup(on ? "AutoBox: In Box On" : "AutoBox: In Box Off");
         try {
-            for (i = 0; i < picked.length; i++) addInBoxMenu(picked[i], 1);
-            if (skipped.length) alert("Skipped:\n" + skipped.join("\n"), SCRIPT_NAME);
+            for (i = 0; i < picked.length; i++) setSwitchAt(picked[i], on, comp.time);
         } finally {
             app.endUndoGroup();
         }
+    }
+
+    function switchOn() {
+        switchSelected(true);
+    }
+
+    function switchOff() {
+        switchSelected(false);
+    }
+
+    // Auto Keys: key the switches from the animation, for the selected layers
+    // (in each of their boxes), or every layer of a selected box.
+    function autoKeysSelected() {
+        var comp = activeComp();
+        if (!comp) return;
+        var sel = comp.selectedLayers, jobs = [], replaced = [], i, j;
+        var job = function (box) {
+            for (var n = 0; n < jobs.length; n++) if (sameLayer(jobs[n].box, box)) return jobs[n];
+            jobs.push({ box: box, layers: [] });
+            return jobs[jobs.length - 1];
+        };
+        for (i = 0; i < sel.length; i++) {
+            if (isCurrentBox(sel[i]) && !boxesOf(comp, sel[i]).length) {
+                var all = listOf(sel[i]);
+                for (j = 0; j < all.length; j++) {
+                    if (!containsLayer(job(sel[i]).layers, all[j])) job(sel[i]).layers.push(all[j]);
+                }
+                continue;
+            }
+            var boxes = boxesOf(comp, sel[i]);
+            for (j = 0; j < boxes.length; j++) {
+                if (!containsLayer(job(boxes[j]).layers, sel[i])) job(boxes[j]).layers.push(sel[i]);
+            }
+        }
+        if (!jobs.length) {
+            alert("Select a box, or layers in a box, first.", SCRIPT_NAME);
+            return;
+        }
+        for (i = 0; i < jobs.length; i++) {
+            for (j = 0; j < jobs[i].layers.length; j++) {
+                var sw = switchOf(jobs[i].layers[j]);
+                if (sw && sw.numKeys && !containsLayer(replaced, jobs[i].layers[j])) replaced.push(jobs[i].layers[j]);
+            }
+        }
+        if (replaced.length) {
+            var names = [];
+            for (i = 0; i < replaced.length; i++) names.push(replaced[i].name);
+            if (!confirm("Replace the In Box keys of " + names.join(", ") + " with keys read from their animation?", false, SCRIPT_NAME)) return;
+        }
+        var keyed = [];
+        app.beginUndoGroup("AutoBox: Auto Keys");
+        try {
+            for (i = 0; i < jobs.length; i++) keyed = keyed.concat(autoKeys(comp, jobs[i].box, jobs[i].layers, false));
+        } finally {
+            app.endUndoGroup();
+        }
+        return "ok:" + (keyed.length ? "In Box keyed from the animation of " + keyed.join(", ") + "." :
+            "Nothing to key: those layers are in for their whole time.");
+    }
+
+    // ------------------------------------------------------------------
+    // For the CEP panel's list of layers
+    // ------------------------------------------------------------------
+    // The box the selection points at, as JSON: its layers, each with its
+    // switch at the current time. Never asks anything.
+    function panelState() {
+        var comp = app.project ? app.project.activeItem : null, box = null, i;
+        if (!(comp instanceof CompItem)) return '{"box":null}';
+        var sel = comp.selectedLayers;
+        for (i = 0; i < sel.length && !box; i++) {
+            if (isCurrentBox(sel[i])) box = sel[i];
+        }
+        for (i = 0; i < sel.length && !box; i++) {
+            var boxes = boxesOf(comp, sel[i]);
+            if (boxes.length) box = boxes[0];
+        }
+        if (!box) {
+            for (i = 0; i < sel.length; i++) {
+                if (isOutdated(sel[i]) || (ownerBox(sel[i]) && isOutdated(ownerBox(sel[i])))) return '{"box":null,"outdated":true}';
+            }
+            return '{"box":null}';
+        }
+        var list = listOf(box), rows = [];
+        for (i = 0; i < list.length; i++) {
+            var L = list[i], sw = switchOf(L);
+            rows.push('{"index":' + L.index + ',"name":' + quote(L.name) + ',"on":' + switchedOn(L, comp.time) +
+                ',"keyed":' + !!(sw && sw.numKeys) + ',"selected":' + !!L.selected + ',"locked":' + !!L.locked + '}');
+        }
+        return '{"box":{"index":' + box.index + ',"name":' + quote(box.name) + ',"layers":[' + rows.join(",") + ']}}';
+    }
+
+    // Flip layer number `index`'s switch at the current time (a row of the
+    // panel's list).
+    function toggleSwitch(s, input) {
+        var comp = app.project ? app.project.activeItem : null;
+        var n = input ? parseInt(input.index, 10) : 0;
+        if (!(comp instanceof CompItem) || !(n >= 1 && n <= comp.numLayers)) return;
+        var layer = comp.layer(n);
+        if (!boxesOf(comp, layer).length) return;
+        if (layer.locked) return "Unlock " + layer.name + " to change its In Box switch.";
+        app.beginUndoGroup("AutoBox: In Box");
+        try {
+            setSwitchAt(layer, !switchedOn(layer, comp.time), comp.time);
+        } finally {
+            app.endUndoGroup();
+        }
+    }
+
+    // Select layer number `index` (a name in the panel's list).
+    function pickLayer(s, input) {
+        var comp = app.project ? app.project.activeItem : null;
+        var n = input ? parseInt(input.index, 10) : 0;
+        if (!(comp instanceof CompItem) || !(n >= 1 && n <= comp.numLayers)) return;
+        deselectAll(comp);
+        comp.layer(n).selected = true;
     }
 
     function releaseBoxes() {
@@ -2865,21 +3170,32 @@
             for (i = 0; i < boxes.length; i++) {
                 var names = [];
                 if (old[i]) names = OLD_LAYOUT_CONTROLS;
-                else for (j = 0; j < CONTROLS.length; j++) names.push(CONTROLS[j].name);
+                else {
+                    for (j = 0; j < CONTROLS.length; j++) names.push(CONTROLS[j].name);
+                    names = names.concat(V30_CONTROLS);
+                }
                 for (j = names.length - 1; j >= 0; j--) {
                     var effect = findControl(boxes[i], names[j]);
                     if (effect) effect.remove();
                 }
+                // Its list: what's left is a plain shape layer.
+                var list = listControls(boxes[i]);
+                while (list.length) {
+                    list[list.length - 1].remove();
+                    list = listControls(boxes[i]);
+                }
             }
+            // The layers' switches go, unless another box still lists them.
             for (k = 0; k < toggles.length; k++) {
                 var toggle = findControl(toggles[k], IN_BOX);
-                if (toggle && toggles[k].locked) kept.push(toggles[k].name);
-                else if (toggle) toggle.remove();
+                if (!toggle || boxesOf(comp, toggles[k]).length) continue;
+                if (toggles[k].locked) kept.push(toggles[k].name);
+                else toggle.remove();
             }
         } finally {
             app.endUndoGroup();
         }
-        if (kept.length) alert("Skipped (locked): " + kept.join(", ") + " — they keep their In Box menu.", SCRIPT_NAME);
+        if (kept.length) alert("Skipped (locked): " + kept.join(", ") + " — they keep their In Box switch.", SCRIPT_NAME);
     }
 
     function showHelp() {
@@ -2887,25 +3203,25 @@
             SCRIPT_NAME + " " + VERSION + " — Braised Tools",
             "",
             "CREATE BOX — select layers, then click. A shape layer is added behind them, sized to",
-            "fit with padding and rounded corners, and the layers are parented to it. Moving,",
-            "scaling or rotating the box moves the whole group. The layers get no expressions:",
-            "animate them as usual.",
+            "fit with padding and rounded corners. The layers are listed in the box's Effect",
+            "Controls (Layer 1, Layer 2...) and keep their parenting: parent them to anything.",
+            "They get no expressions: animate them as usual.",
             "",
-            "SMART ANIMATE — the box follows the layers' keyframes, not every frame. A move that",
-            "brings a layer into view (from clear of where it ends up, or fading or scaling in)",
-            "brings it in; one that takes it clear away (or fades or scales it out, or erases it)",
-            "takes it out, and so does its out point; smaller moves reposition it. The box morphs",
-            "to fit the layers that are in, each on its own curve, and keeps a leaving layer's",
-            "space until the next one comes in. Layers without keyframes come in at their in",
-            "point over Morph Time. Freeze (Effect Controls) holds the box. IN BOX adds a menu",
-            "to the selected layers: keyframe In / Out to say yourself when a layer counts.",
-            "MATTE uses the box as its layers' track matte (After Effects 2023+).",
+            "IN BOX — each layer gets an In Box switch (a checkbox in its Effect Controls). Only",
+            "it, and the layer's in and out points, decide whether the layer counts: hiding it,",
+            "lowering its opacity or parenting it changes nothing. Keyframe the switch (or use",
+            "On / Off here) to say when a layer comes in and goes. AUTO KEYS keys the switches",
+            "from the layers' animation for you (Create Box and Add to Box do it too).",
+            "",
+            "HOW IT MOVES — the box fits each layer that's in where it comes to rest, so you can",
+            "animate inside it. When a switch flips, it morphs: on the curve of a move that starts",
+            "there, else over Morph Time. A layer switched off keeps its space until another one",
+            "switches on (When Empty: Collapse shrinks it when none are left). Freeze (Effect",
+            "Controls) holds the box. MATTE makes the box its layers' track matte (AE 2023+).",
             "",
             "LOOK — fill, stroke, gradients and corner roundness are the box's own shape",
-            "properties (its Contents). Gradients stretch with the box: their Start/End Point are",
-            "percentages of it. Padding, size and animation settings are in Effect Controls.",
-            "Panel values are the defaults for new boxes; Apply to Box pushes them onto the",
-            "selected boxes (animated properties are left alone).",
+            "properties (its Contents). Gradients stretch with the box. Panel values are the",
+            "defaults for new boxes; Apply to Box pushes them onto the selected boxes.",
             "",
             "ADD TO BOX — select a box and other layers. REMOVE — select layers in a box.",
             "RELEASE — bakes the box's size to plain keyframes and removes the rig.",
@@ -3022,9 +3338,11 @@
             return b;
         }
 
+        var status = null;
         function run(fn) {
             try {
-                fn(s);
+                var r = fn(s);
+                if (status) status.text = (typeof r == "string" && r.indexOf("ok:") === 0) ? r.substring(3) : "";
             } catch (err) {
                 alert("Something went wrong:\n" + err.toString() + (err.line ? " (line " + err.line + ")" : ""), SCRIPT_NAME);
             }
@@ -3100,18 +3418,17 @@
         number(r, "minHeight", "Minimum box height (px), 0 = fit contents", 4, 0);
         r = row(t, "Anchor");
         dropdown(r, "anchor", ANCHORS, "The point of the box that stays put while it grows, and that it grows from");
-        checkbox(t, "Ignore hidden layers", "ignoreHidden", "Layers whose video switch is off don't count");
 
         t = tab(tabs, "Animate");
-        checkbox(t, "Smart Animate", "smartAnimate",
-            "The box morphs to fit the layers coming in, on their keyframe curves, and holds while layers leave. " +
-            "Off: it follows the layers every frame");
+        checkbox(t, "Follow every frame", "followAll",
+            "Off: the box fits each layer where it comes to rest and morphs when an In Box switch flips. " +
+            "On: it follows the layers that are in every frame");
         r = row(t, "Grow from");
         dropdown(r, "growFrom", GROW_FROM,
             "Where the box grows from when the first layer comes in: the side it comes from (Motion), Box Anchor, or no growing (Snap)");
         r = row(t, "When empty");
-        dropdown(r, "whenEmpty", WHEN_EMPTY, "When the last layer leaves: keep the box (Hold) or shrink it away with that layer (Collapse)");
-        slider(t, "Morph", "morphTime", 0, 2, "Morph Time (s): how long the box takes to fit a layer that comes in without keyframes", 0, 60, 2);
+        dropdown(r, "whenEmpty", WHEN_EMPTY, "When the last layer switches off: keep the box (Hold) or shrink it away (Collapse)");
+        slider(t, "Morph", "morphTime", 0, 2, "Morph Time (s): how long the box takes to change when a switch flips with no move to follow", 0, 60, 2);
         r = row(t, "Ease");
         dropdown(r, "morphEase", EASES, "Morph Ease: the easing of those morphs");
 
@@ -3137,7 +3454,10 @@
         button(g, "Select Members", selectMembers, "Select every layer in the selected box(es)");
         g = buttonRow();
         button(g, "Matte", matteBoxes, "Use the box as the track matte of its layers (click again to remove). After Effects 2023+");
-        button(g, "In Box", addInBoxToggles, "Add an In Box menu to the selected layers: Auto, or keyframe In / Out to say when the box fits them");
+        button(g, "Auto Keys", autoKeysSelected, "Key the In Box switches of the selected layers (or a selected box's layers) from their animation");
+        g = buttonRow();
+        button(g, "In Box On", switchOn, "Key the selected layers' In Box switch on at the current time");
+        button(g, "In Box Off", switchOff, "Key the selected layers' In Box switch off at the current time");
         g = buttonRow();
         button(g, "Release", releaseBoxes, "Bake the box's size and remove the AutoBox rig from the selected box(es)");
         var help = g.add("button", undefined, "?");
@@ -3145,6 +3465,8 @@
         help.helpTip = "How AutoBox works";
         help.onClick = showHelp;
 
+        status = win.add("statictext", undefined, "", { multiline: true });
+        status.alignment = ["fill", "top"];
         var footer = win.add("statictext", undefined, SCRIPT_NAME + " " + VERSION + " · Braised Tools");
         footer.alignment = ["center", "top"];
 
@@ -3169,9 +3491,14 @@
         apply: applySettings,
         select: selectMembers,
         matte: matteBoxes,
-        inbox: addInBoxToggles,
+        on: switchOn,
+        off: switchOff,
+        autokeys: autoKeysSelected,
         release: releaseBoxes,
-        help: showHelp
+        help: showHelp,
+        state: panelState,
+        toggle: toggleSwitch,
+        pick: pickLayer
     };
 
     // Panel settings arrive as a plain object literal; fill gaps from DEFAULTS.
@@ -3185,11 +3512,13 @@
         return s;
     }
 
+    // Returns "ok", "ok:" + a note for the panel's status line, the panel's
+    // state (JSON), or what went wrong.
     function hostRun(action, input) {
         if (!HOST_ACTIONS.hasOwnProperty(action)) return "Unknown action: " + action;
         try {
-            HOST_ACTIONS[action](normalizeSettings(input));
-            return "ok";
+            var r = HOST_ACTIONS[action](normalizeSettings(input), input);
+            return typeof r == "string" ? r : "ok";
         } catch (err) {
             return "Something went wrong: " + err.toString() + (err.line ? " (line " + err.line + ")" : "");
         }
@@ -3206,7 +3535,7 @@
         AUTOBOX_TEST.api = {
             VERSION: VERSION,
             buildExpression: buildExpression,
-            buildSwitchProbe: buildSwitchProbe,
+            buildAutoKeysProbe: buildAutoKeysProbe,
             homeOf: homeOf,
             gradientPointExpression: gradientPointExpression,
             gradientPoints: gradientPoints,
@@ -3218,7 +3547,10 @@
             applySettings: applySettings,
             selectMembers: selectMembers,
             matteBoxes: matteBoxes,
-            addInBoxToggles: addInBoxToggles,
+            switchOn: switchOn,
+            switchOff: switchOff,
+            autoKeysSelected: autoKeysSelected,
+            panelState: panelState,
             releaseBoxes: releaseBoxes,
             hostRun: hostRun,
             buildUI: buildUI
