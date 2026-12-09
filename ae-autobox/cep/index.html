@@ -74,12 +74,6 @@
             <span class="hint" id="anchor-name">Top Left</span>
           </div>
         </div>
-
-        <div class="prop">
-          <span class="twirl-space"></span>
-          <label class="name" for="ignore-hidden">Ignore Hidden</label>
-          <div class="value"><label class="check"><input id="ignore-hidden" type="checkbox" data-key="ignoreHidden"><span class="box"></span><span class="hint">Hidden layers take no space</span></label></div>
-        </div>
       </div>
     </section>
 
@@ -93,8 +87,8 @@
       <div class="body">
         <div class="prop">
           <span class="twirl-space"></span>
-          <label class="name" for="smart-animate">Smart Animate</label>
-          <div class="value"><label class="check"><input id="smart-animate" type="checkbox" data-key="smartAnimate"><span class="box"></span><span class="hint">Box morphs to fit layers coming in</span></label></div>
+          <label class="name" for="follow-all" title="Follow Every Frame">Follow Every Frame</label>
+          <div class="value"><label class="check" title="Track the layers every frame instead of where they come to rest"><input id="follow-all" type="checkbox" data-key="followAll"><span class="box"></span><span class="hint">Track the layers every frame instead of where they come to rest</span></label></div>
         </div>
 
         <div class="prop">
@@ -267,24 +261,43 @@
       </div>
       <div class="pair">
         <button type="button" data-action="matte" title="Use the box as the track matte of its layers; click again to remove. After Effects 2023+">Matte</button>
-        <button type="button" data-action="inbox" title="Add an In Box menu to the selected layers: Auto, or keyframe In / Out to say when the box fits them">In Box</button>
+        <button type="button" data-action="release" title="Bake the box's size and remove the AutoBox rig from the selected box(es)">Release</button>
       </div>
-      <button type="button" data-action="release" title="Bake the box's size and remove the AutoBox rig from the selected box(es)">Release</button>
     </div>
 
     <p class="status" id="status" role="status" aria-live="polite"></p>
 
+    <!-- Layers: the list of the box the selection points at -->
+    <section class="fx layers" id="layers" data-twirl="g-layers">
+      <div class="head" role="button" tabindex="0">
+        <span class="twirl" aria-hidden="true"></span>
+        <span class="label"><span class="title">Layers</span></span>
+        <span class="box-name" id="layers-box"></span>
+      </div>
+      <div class="body">
+        <div class="pair tools">
+          <button type="button" data-action="on" title="Key the selected layers' In Box switch on at the current time">On</button>
+          <button type="button" data-action="off" title="Key the selected layers' In Box switch off at the current time">Off</button>
+          <button type="button" data-action="autokeys" title="Key the In Box switches of the selected layers (or of a selected box's layers) from their animation">Auto Keys</button>
+        </div>
+        <ul class="layer-list" id="layer-list" aria-label="The box's layers and their In Box switches"></ul>
+        <p class="note" id="layers-note">Select a box, or one of its layers.</p>
+      </div>
+    </section>
+
     <details class="help">
       <summary>How it works</summary>
-      <p><strong>Create Box</strong> puts a shape layer behind the selected layers and parents them to it. The layers get no expressions: animate them as usual. Moving, scaling or rotating the box moves the group. Any layer parented to a box is in that box, so editing text, renaming or reordering layers is safe. Use <strong>Add to Box</strong> and <strong>Remove</strong> to change what's in a box.</p>
-      <p><strong>Smart Animate</strong> follows the layers' keyframes, not every frame. A move that brings a layer into view (from clear of where it ends up, or fading or scaling in) brings it in; a move that takes it clear away (or fades or scales it out, or erases it) takes it out, and so does its out point; smaller moves reposition it. The box morphs to fit the layers that are in, each on its own curve, growing from the side a layer comes from (<strong>Grow From</strong>), and keeps a leaving layer's space until the next one comes in (or shrinks away with it: <strong>When Empty</strong>). Layers without keyframes, and text changes, get <strong>Morph Time</strong>.</p>
-      <p><strong>In Box</strong> adds a menu to the selected layers: leave it on Auto, or keyframe In / Out to say yourself when a layer counts. <strong>Freeze</strong>, in the box's Effect Controls, holds the box. <strong>Matte</strong> uses the box as its layers' track matte (After Effects 2023+); click it again to take the mattes off.</p>
+      <p><strong>Create Box</strong> puts a shape layer behind the selected layers and lists them in the box's Effect Controls (Layer 1, Layer 2&hellip;). The layers get no expressions and keep their parenting: that's yours. If they all share a parent, the box gets it too, so it turns and scales with them. Renaming, reordering or editing text is safe. <strong>Add to Box</strong> and <strong>Remove</strong> change the list.</p>
+      <p>Each layer gets an <strong>In Box</strong> switch, a checkbox in its own Effect Controls, and that switch alone decides whether the box fits the layer (between its in and out points). Hiding a layer, its opacity or its parenting change nothing. Keyframe the switch, or use <strong>On</strong> and <strong>Off</strong> (in Layers, above) to key the selected layers' switches at the current time. <strong>Auto Keys</strong> keys the switches from the layers' animation (slides, fades, scale-ins, typewriters, out points); Create Box and Add to Box do it too.</p>
+      <p>The <strong>Layers</strong> list shows the selected box's layers, or the box of a selected layer. Click a switch to flip it at the current time, or a name to select that layer. A diamond means the switch has keyframes.</p>
+      <p>The box fits each layer where it comes to rest, so you can animate it inside the box, even inside a matte. When a switch flips, the box morphs: on the curve of a move that starts there, else over <strong>Morph Time</strong> with <strong>Morph Ease</strong>, growing from where the layer comes from (<strong>Grow From</strong>). A layer switched off keeps its space until another one switches on; <strong>When Empty</strong>: Collapse shrinks the box away when none are left. <strong>Follow Every Frame</strong> tracks the layers every frame instead.</p>
+      <p><strong>Freeze</strong>, in the box's Effect Controls, holds the box. <strong>Matte</strong> uses the box as its layers' track matte (After Effects 2023+); click it again to take the mattes off.</p>
       <p>The look lives in the box's <strong>Contents</strong>: Fill, Stroke, Gradient Fill, Gradient Stroke and the rectangle's Roundness, native and yours to edit or animate. Gradients stretch with the box: their Start and End Point are percentages of it. Padding, size and animation settings are in the box's <strong>Effect Controls</strong>.</p>
-      <p>Drag a blue value left or right to change it (Shift for bigger steps, Ctrl/Cmd for finer ones), or click it to type. These panel values are the defaults for new boxes; <strong>Apply to Box</strong> pushes them onto selected boxes (animated properties are left alone).</p>
+      <p>Drag a blue value left or right to change it (Shift for bigger steps, Ctrl/Cmd for finer ones), or click it to type. These panel values are the defaults for new boxes; <strong>Apply to Box</strong> pushes them onto selected boxes (animated properties are left alone) and converts boxes made with an older AutoBox.</p>
       <p><strong>Release</strong> bakes the box's size into plain values and keyframes and removes the rig.</p>
     </details>
 
-    <footer>AutoBox <span id="version">3.0.0</span> &middot; Braised Tools</footer>
+    <footer>AutoBox <span id="version">3.1.0</span> &middot; Braised Tools</footer>
   </main>
   <script src="js/panel.js"></script>
 </body>

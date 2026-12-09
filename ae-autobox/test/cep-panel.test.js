@@ -13,6 +13,7 @@ const zlib = require('zlib');
 const acorn = require('acorn');
 const { JSDOM } = require('jsdom');
 const { createHost, Prop, SCRIPT_PATH } = require('./ae-mock');
+const { listNames, switchOf, keySwitch, oldScene } = require('./helpers');
 const { stageExtension } = require('../scripts/build-zxp');
 
 const ROOT = path.join(__dirname, '..');
@@ -32,56 +33,108 @@ function near(actual, expected, msg) {
   assert.ok(Math.abs(actual - expected) < 1e-6, `${msg || 'value'}: expected ${expected}, got ${actual}`);
 }
 
+// `reply(script)` may answer a call instead of After Effects (undefined:
+// run it). `pending` counts calls not answered yet.
 function fakeCep() {
   return {
     calls: [],
     keyInterest: [],
     fail: false,
+    pending: 0,
+    reply: null,
     registerKeyEventsInterest(json) { this.keyInterest.push(json); },
     getSystemPath: () => 'file://' + encodeURI(EXT_DIR),
     getHostEnvironment: () => JSON.stringify({ appSkinInfo: { panelBackgroundColor: { color: { red: 35, green: 35, blue: 35 } } } }),
     addEventListener() {},
     evalScript(script, cb) {
       this.calls.push(script);
+      this.pending++;
       setImmediate(() => {
         let r;
         try {
           if (this.fail) throw new Error('host failure');
-          r = vm.runInThisContext(script);
+          r = this.reply ? this.reply(script) : undefined;
+          if (r === undefined) r = vm.runInThisContext(script);
         } catch (e) {
           r = 'EvalScript error.';
         }
+        this.pending--;
         cb(r === undefined ? 'undefined' : String(r));
       });
     },
   };
 }
 
+// The calls the panel made for `action`, with the input each one sent.
+function hostCalls(cep, action) {
+  const head = `$.global.AutoBoxHost.run(${JSON.stringify(action)}, `;
+  return cep.calls.filter((c) => c.startsWith(head)).map((c) => JSON.parse(c.slice(head.length, -1)));
+}
+
 async function openPanel(host, { cep = fakeCep(), storage, twirls } = {}) {
   globalThis.$.global = globalThis;
   globalThis.$.evalFile = (p) => vm.runInThisContext(fs.readFileSync(String(p), 'utf8'), { filename: String(p) });
   delete globalThis.AutoBoxHost;
-  const dom = new JSDOM(HTML, { url: 'https://autobox.test/', runScripts: 'outside-only' });
+  const dom = new JSDOM(HTML, { url: 'https://autobox.test/', runScripts: 'outside-only', pretendToBeVisual: true });
   const w = dom.window;
   if (storage) w.localStorage.setItem('braised.autobox.settings', JSON.stringify(storage));
   if (twirls) w.localStorage.setItem('braised.autobox.twirls', JSON.stringify(twirls));
   if (cep) w.__adobe_cep__ = cep;
+  // The panel's polling timer and clock: the test fires the timer (p.poll),
+  // which moves the clock on, so nothing runs on its own and no timer keeps
+  // the process alive.
+  const timers = [];
+  const clock = { now: 1e6 };
+  w.setInterval = (fn, ms) => { timers.push({ fn, ms }); return timers.length; };
+  w.clearInterval = () => {};
+  w.Date.now = () => clock.now;
   w.eval(PANEL_JS);
-  await tick();
-  await tick();
+  // The pointer is over the panel (it only polls while it's in use).
+  w.document.documentElement.dispatchEvent(new w.MouseEvent('mouseenter'));
   const $ = (sel) => w.document.querySelector(sel);
+  const $$ = (sel) => Array.from(w.document.querySelectorAll(sel));
+  // Until every call to After Effects is answered (and what it set off).
+  const settle = async () => {
+    for (let i = 0; i < 50; i++) {
+      await tick();
+      if (!cep || !cep.pending) return;
+    }
+    assert.fail('the panel never stops calling After Effects');
+  };
+  await settle();
   // A drag holds the left button (buttons = 1) until mouseup.
   const mouse = (type, x, y, mods = {}) => new w.MouseEvent(type, Object.assign({
     bubbles: true, button: 0, buttons: type === 'mouseup' ? 0 : 1, clientX: x, clientY: y || 0,
   }, mods));
   const p = {
-    w, cep, $,
+    w, cep, $, $$, timers, clock, settle,
     settings: () => w.AutoBoxPanel.settings(),
     status: () => $('#status'),
     async click(sel) {
-      $(sel).click();
-      await tick();
-      await tick();
+      (typeof sel === 'string' ? $(sel) : sel).click();
+      await settle();
+    },
+    // A second later: fire the polling timer.
+    async poll() {
+      timers.forEach((t) => {
+        clock.now += t.ms;
+        t.fn();
+      });
+      await settle();
+    },
+    // The Layers list as shown: one entry per row.
+    rows: () => $$('#layer-list .layer').map((r) => ({
+      name: r.querySelector('.pick').textContent,
+      on: r.querySelector('.switch').getAttribute('aria-checked') === 'true',
+      keyed: r.classList.contains('keyed'),
+      selected: r.classList.contains('selected'),
+      locked: r.querySelector('.switch').disabled && r.querySelector('.pick').disabled,
+    })),
+    row: (name) => $$('#layer-list .layer').find((r) => r.querySelector('.pick').textContent === name),
+    note: () => ($('#layers-note').hidden ? '' : $('#layers-note').textContent),
+    stateCalls: () => (cep ? hostCalls(cep, 'state').length : 0),
+    key(el, key, opts = {}) {
+      el.dispatchEvent(new w.KeyboardEvent('keydown', Object.assign({ key, bubbles: true, cancelable: true }, opts)));
     },
     // Pick a menu item with the keyboard (the menu keeps focus).
     choose(sel, value) {
@@ -126,6 +179,12 @@ function sizeExpression(box) {
   const group = box.contentsState.children.find((c) => c.name === 'AutoBox');
   const rect = group.children.find((c) => c.matchName === 'ADBE Vectors Group').children.find((c) => c.matchName === 'ADBE Vector Shape - Rect');
   return rect.children[0].expression;
+}
+
+// Compare layers by name: a failing assert on a mock layer would print the
+// whole comp.
+function nameOf(layer) {
+  return layer ? layer.name : null;
 }
 
 function hasEffect(layer, name) {
@@ -208,8 +267,10 @@ test('the panel loads AutoBox.jsx into After Effects and creates a box', async (
   assert.equal(box.effectValue('Box Anchor'), 5);
   assert.equal(box.boxRect().roundness, 0);
   near(paint(box, 'Fill').value('ADBE Vector Fill Color'), [27 / 255, 54 / 255, 67 / 255, 1], 'the starting look is native');
-  assert.equal(title.parent, box);
-  assert.equal(sub.parent, box);
+  assert.deepEqual(listNames(box), ['Title', 'Subtitle'], 'the layers are on the box\'s list');
+  assert.equal(nameOf(title.parent), null, 'and keep their parenting');
+  assert.equal(switchOf(title).value, 1, 'each gets an In Box switch, on');
+  assert.equal(switchOf(sub).value, 1);
   assert.equal(title.tprop('ADBE Position').expression, '', 'the layers get no expressions');
 
   const saved = JSON.parse(p.w.localStorage.getItem('braised.autobox.settings'));
@@ -345,21 +406,25 @@ test('colors, Apply to Box, Select Members and Release work from the panel', asy
   assert.deepEqual(host.alerts, []);
   assert.equal(sizeExpression(box), '', 'the size is baked');
   assert.deepEqual(box.boxRect(), before);
-  assert.ok(!hasEffect(box, 'Padding') && !hasEffect(box, 'Smart Animate'), 'the rig is removed');
+  assert.ok(!hasEffect(box, 'Padding') && !hasEffect(box, 'Follow Every Frame'), 'the rig is removed');
 });
 
-test('the Animation section sets Smart Animate, Grow From, When Empty, Morph Time and Morph Ease', async () => {
+test('the Animation section sets Follow Every Frame, Grow From, When Empty, Morph Time and Morph Ease', async () => {
   const host = createHost();
   const { comp, title, sub } = scene(host);
   const p = await openPanel(host);
   const v = (k) => p.settings()[k];
   const hot = p.$('.hot[data-key="morphTime"]');
-  assert.ok(p.$('#smart-animate').checked);
+  assert.equal(p.$('#smart-animate, #ignore-hidden, [data-key="smartAnimate"], [data-key="ignoreHidden"]'), null, 'Smart Animate and Ignore Hidden are gone');
+  assert.ok(!p.$('#follow-all').checked, 'Follow Every Frame starts off');
+  assert.ok(p.$('.fx[data-twirl="g-animation"] #follow-all'), 'in the Animation section');
+  assert.equal(p.$('#follow-all').closest('.prop').querySelector('.hint').textContent,
+    'Track the layers every frame instead of where they come to rest');
   assert.equal(hot.textContent, '0.40', 'seconds, two decimals');
   assert.equal(p.$('#morph-ease').value, '4');
 
-  p.$('#smart-animate').click();
-  assert.equal(v('smartAnimate'), 0);
+  p.$('#follow-all').click();
+  assert.equal(v('followAll'), 1);
   p.type('morphTime', 1.234);
   assert.equal(v('morphTime'), 1.23);
   assert.equal(hot.textContent, '1.23');
@@ -394,7 +459,8 @@ test('the Animation section sets Smart Animate, Grow From, When Empty, Morph Tim
   await p.click('[data-action="create"]');
   assert.deepEqual(host.alerts, []);
   const box = comp.layer('AutoBox 1');
-  assert.equal(box.effectValue('Smart Animate'), 0);
+  assert.equal(box.effectValue('Follow Every Frame'), 1);
+  assert.ok(!hasEffect(box, 'Smart Animate') && !hasEffect(box, 'Ignore Hidden'));
   assert.equal(box.effectValue('Morph Time'), 0.5);
   assert.equal(box.effectValue('Morph Ease'), 2);
   assert.equal(box.effectValue('Grow From'), 3);
@@ -402,44 +468,35 @@ test('the Animation section sets Smart Animate, Grow From, When Empty, Morph Tim
 
   p.type('padding', 10);
   await p.click('.reset[data-group="animation"]');
-  assert.deepEqual([v('smartAnimate'), v('growFrom'), v('whenEmpty'), v('morphTime'), v('morphEase')], [1, 1, 1, 0.4, 4]);
+  assert.deepEqual([v('followAll'), v('growFrom'), v('whenEmpty'), v('morphTime'), v('morphEase')], [0, 1, 1, 0.4, 4]);
   assert.equal(p.$('#grow-from').value, '1');
-  assert.ok(p.$('#smart-animate').checked);
+  assert.ok(!p.$('#follow-all').checked);
   assert.equal(hot.textContent, '0.40');
   assert.equal(p.$('#morph-ease').value, '4');
   assert.equal(v('padding'), 10, 'other sections are untouched');
   assert.equal(JSON.parse(p.w.localStorage.getItem('braised.autobox.settings')).morphTime, 0.4);
 });
 
-test('Matte and In Box run on the selected box and layers', async () => {
+test('Matte runs on the selected box', async () => {
   const host = createHost();
   const { comp, title, sub } = scene(host);
   const p = await openPanel(host);
-  const lastCall = () => p.cep.calls[p.cep.calls.length - 1];
   comp.select(title, sub);
   await p.click('[data-action="create"]');
   const box = comp.layer('AutoBox 1');
 
   comp.select(box);
   await p.click('[data-action="matte"]');
-  assert.match(lastCall(), /AutoBoxHost\.run\("matte", /);
+  assert.equal(hostCalls(p.cep, 'matte').length, 1);
   assert.equal(p.status().textContent, '');
   assert.deepEqual(host.alerts, []);
-  assert.equal(title.trackMatteLayer, box);
-  assert.equal(sub.trackMatteLayer, box);
+  assert.equal(nameOf(title.trackMatteLayer), 'AutoBox 1');
+  assert.equal(nameOf(sub.trackMatteLayer), 'AutoBox 1');
   assert.ok(box.enabled, 'the box stays visible as the background');
   await p.click('[data-action="matte"]');
-  assert.equal(title.trackMatteLayer, null, 'a second click takes the mattes off');
-  assert.equal(sub.trackMatteLayer, null);
-
-  comp.select(title);
-  await p.click('[data-action="inbox"]');
-  assert.match(lastCall(), /AutoBoxHost\.run\("inbox", /);
-  assert.equal(p.status().textContent, '');
-  assert.deepEqual(host.alerts, []);
-  assert.equal(title.effectValue('In Box'), 1, 'Auto: nothing changes until it is keyframed');
-  assert.ok(!hasEffect(sub, 'In Box'), 'only the selected layer gets one');
-  assert.ok(!hasEffect(box, 'In Box'));
+  assert.equal(nameOf(title.trackMatteLayer), null, 'a second click takes the mattes off');
+  assert.equal(nameOf(sub.trackMatteLayer), null);
+  assert.equal(p.$('[data-action="inbox"]'), null, 'the In Box button is gone: the Layers section has the switches');
 });
 
 test('settings are remembered, old ones are dropped and each section resets to its defaults', async () => {
@@ -448,7 +505,10 @@ test('settings are remembered, old ones are dropped and each section resets to i
   const p = await openPanel(host, { storage: {
     padding: 12, anchor: 9, morphTime: 1.5, fillColor: [1, 0, 0], morphEase: 'x', radius: null,
     layout: 3, gap: 40, align: 2, justify: 4, fillColor2: [1, 1, 1], strokeColor2: [0, 0, 0], bogus: 5,
+    smartAnimate: 0, ignoreHidden: 0,
   } });
+  assert.equal(p.settings().followAll, 1, '3.0\'s Smart Animate off is Follow Every Frame on');
+  assert.ok(p.$('#follow-all').checked);
   assert.equal(p.$('.hot[data-key="padding"]').textContent, '12');
   assert.equal(p.$('.hot[data-key="morphTime"]').textContent, '1.50');
   assert.equal(p.$('#morph-ease').value, '4', 'bad stored values fall back to defaults');
@@ -540,11 +600,11 @@ test('the panel hands the keyboard back to After Effects', async () => {
   sel.focus();
   sel.value = '2';
   sel.dispatchEvent(new p.w.Event('change'));
-  assert.equal(p.w.document.activeElement, sel, 'keyboard users keep stepping through a menu');
+  assert.ok(p.w.document.activeElement === sel, 'keyboard users keep stepping through a menu');
   sel.dispatchEvent(p.mouse('mousedown', 1));
   sel.value = '3';
   sel.dispatchEvent(new p.w.Event('change'));
-  assert.notEqual(p.w.document.activeElement, sel, 'after a mouse pick the menu gives up focus');
+  assert.ok(p.w.document.activeElement !== sel, 'after a mouse pick the menu gives up focus');
   p.w.document.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
 
   const hot = p.$('.hot[data-key="morphTime"]');
@@ -622,4 +682,355 @@ test('huge numbers are rejected and quick clicks still open the editor', async (
   hot.dispatchEvent(p.mouse('mousedown', 50));
   p.w.document.dispatchEvent(p.mouse('mousemove', 51, 0, { buttons: 0 }));
   assert.ok(hot.querySelector('input'), 'the editor opens');
+});
+
+// ---------------------------------------------------------------------------
+// The Layers section: the list of the box the selection points at
+// ---------------------------------------------------------------------------
+
+// A scene with a box made from the panel (the box ends up selected).
+async function layersPanel(opts) {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const p = await openPanel(host, opts);
+  comp.select(title, sub);
+  await p.click('[data-action="create"]');
+  assert.deepEqual(host.alerts, []);
+  return { host, comp, title, sub, box: comp.layer('AutoBox 1'), p };
+}
+
+test('the Layers section lists the selected box\'s layers with their In Box switches', async () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const p = await openPanel(host);
+  assert.ok(p.$('#layers').classList.contains('open'), 'open to start with');
+  assert.equal(p.$('#layers > .head .title').textContent, 'Layers');
+  assert.deepEqual(p.rows(), []);
+  assert.equal(p.note(), 'Select a box, or one of its layers.');
+  assert.equal(p.$('#layers-box').textContent, '');
+
+  comp.select(title, sub);
+  await p.click('[data-action="create"]');
+  assert.equal(p.$('#layers-box').textContent, 'AutoBox 1', 'the new box is selected: its list shows');
+  assert.equal(p.note(), '');
+  assert.deepEqual(p.rows(), [
+    { name: 'Title', on: true, keyed: false, selected: false, locked: false },
+    { name: 'Subtitle', on: true, keyed: false, selected: false, locked: false },
+  ]);
+  const sw = p.row('Title').querySelector('.switch');
+  assert.equal(sw.tagName, 'BUTTON');
+  assert.equal(sw.getAttribute('role'), 'switch');
+  assert.equal(sw.getAttribute('aria-label'), 'Title: In Box');
+  assert.equal(p.row('Title').querySelector('.pick').tagName, 'BUTTON');
+
+  // One of its layers selected: the same box, that layer highlighted.
+  comp.select(sub);
+  await p.poll();
+  assert.equal(p.$('#layers-box').textContent, 'AutoBox 1');
+  assert.deepEqual(p.rows().map((r) => r.selected), [false, true]);
+  assert.equal(p.row('Subtitle').querySelector('.pick').getAttribute('aria-current'), 'true');
+
+  // The switch at the comp's current time; a diamond when it has keys;
+  // locked layers can't be changed.
+  keySwitch(title, [[0, 1], [2, 0]]);
+  sub.locked = true;
+  comp.time = 3;
+  await p.poll();
+  assert.deepEqual(p.rows(), [
+    { name: 'Title', on: false, keyed: true, selected: false, locked: false },
+    { name: 'Subtitle', on: true, keyed: false, selected: true, locked: true },
+  ]);
+  assert.equal(sw.getAttribute('aria-label'), 'Title: In Box (keyframed)');
+  comp.time = 1;
+  await p.poll();
+  assert.equal(p.rows()[0].on, true, 'follows the current time');
+  assert.ok(p.row('Title').querySelector('.switch') === sw, 'rows are updated in place');
+
+  // Names are shown as text, whatever they hold.
+  title.name = 'Über <b>"Title"</b> — \\ 1';
+  await p.poll();
+  assert.equal(p.rows()[0].name, 'Über <b>"Title"</b> — \\ 1');
+  assert.equal(p.$('#layer-list b'), null);
+  assert.deepEqual(host.alerts, [], 'reading the state never alerts');
+});
+
+test('clicking a switch, or Enter / Space on it, flips it at the current time', async () => {
+  const { host, comp, title, sub, p } = await layersPanel();
+  comp.time = 2;
+  const sw = () => p.row('Title').querySelector('.switch');
+  const before = p.stateCalls();
+  await p.click(sw());
+  const calls = hostCalls(p.cep, 'toggle');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].index, title.index, 'the layer\'s index');
+  assert.equal(calls[0].padding, 32, 'merged into the panel settings');
+  assert.equal(p.status().textContent, '');
+  const s = switchOf(title);
+  assert.equal(s.numKeys, 2, 'keyed off here, holding on from the in point');
+  assert.equal(s.valueAtTime(1, false), 1);
+  assert.equal(s.valueAtTime(2, false), 0);
+  assert.ok(p.stateCalls() > before, 'the list is refreshed');
+  assert.deepEqual(p.rows()[0], { name: 'Title', on: false, keyed: true, selected: false, locked: false });
+  assert.equal(switchOf(sub).numKeys, 0, 'other layers are untouched');
+
+  // Keyboard users: Space and Enter flip it, and it keeps the focus.
+  const el = sw();
+  el.focus();
+  p.key(el, ' ');
+  await p.settle();
+  assert.equal(switchOf(title).valueAtTime(2, false), 1);
+  assert.equal(p.rows()[0].on, true);
+  assert.ok(p.w.document.activeElement === el, 'the switch keeps the focus');
+  p.key(el, 'Enter');
+  await p.settle();
+  assert.equal(switchOf(title).valueAtTime(2, false), 0);
+  assert.equal(p.rows()[0].on, false);
+  assert.equal(hostCalls(p.cep, 'toggle').length, 3);
+  assert.deepEqual(host.alerts, []);
+});
+
+test('a locked layer\'s switch does nothing, and a refused flip is undone', async () => {
+  const { host, title, sub, p } = await layersPanel();
+  sub.locked = true;
+  await p.poll();
+  await p.click(p.row('Subtitle').querySelector('.switch'));
+  assert.equal(hostCalls(p.cep, 'toggle').length, 0, 'disabled');
+
+  // The flip shows at once; when After Effects says no, the refresh undoes it.
+  p.cep.reply = (script) => (script.includes('run("toggle"') ? 'Unlock Title to change its In Box switch.' : undefined);
+  const sw = p.row('Title').querySelector('.switch');
+  sw.click();
+  assert.equal(sw.getAttribute('aria-checked'), 'false', 'shown at once');
+  await p.settle();
+  assert.equal(p.status().textContent, 'Unlock Title to change its In Box switch.');
+  assert.ok(p.status().classList.contains('error'));
+  assert.equal(sw.getAttribute('aria-checked'), 'true', 'back as it is');
+  assert.equal(switchOf(title).numKeys, 0);
+  assert.deepEqual(host.alerts, []);
+});
+
+test('clicking a layer\'s name selects that layer', async () => {
+  const { comp, title, sub, p } = await layersPanel();
+  await p.click(p.row('Subtitle').querySelector('.pick'));
+  assert.deepEqual(hostCalls(p.cep, 'pick').map((i) => i.index), [sub.index]);
+  assert.deepEqual(comp.selectedLayers.map((l) => l.name), ['Subtitle']);
+  assert.deepEqual(p.rows().map((r) => r.selected), [false, true], 'refreshed');
+  assert.equal(p.status().textContent, '');
+
+  const name = p.row('Title').querySelector('.pick');
+  name.focus();
+  p.key(name, 'Enter');
+  await p.settle();
+  assert.deepEqual(comp.selectedLayers.map((l) => l.name), ['Title']);
+  assert.deepEqual(p.rows().map((r) => r.selected), [true, false]);
+  assert.equal(title.selected, true);
+});
+
+test('On, Off and Auto Keys key the selected layers\' switches and refresh the list', async () => {
+  const { host, comp, title, box, p } = await layersPanel();
+  comp.select(title);
+  comp.time = 1;
+  let n = p.stateCalls();
+  await p.click('[data-action="off"]');
+  assert.equal(hostCalls(p.cep, 'off').length, 1);
+  assert.equal(switchOf(title).valueAtTime(1, false), 0);
+  assert.equal(switchOf(title).valueAtTime(0, false), 1);
+  assert.deepEqual(p.rows()[0], { name: 'Title', on: false, keyed: true, selected: true, locked: false });
+  assert.ok(p.stateCalls() > n, 'refreshed after Off');
+
+  n = p.stateCalls();
+  await p.click('[data-action="on"]');
+  assert.equal(hostCalls(p.cep, 'on').length, 1);
+  assert.equal(switchOf(title).valueAtTime(1, false), 1);
+  assert.equal(p.rows()[0].on, true);
+  assert.ok(p.stateCalls() > n, 'refreshed after On');
+  assert.equal(p.status().textContent, '');
+  assert.deepEqual(host.alerts, []);
+
+  // Auto Keys on the box: Title's keys are replaced (after a confirm) by
+  // what its animation says: none, it's in all the time.
+  comp.select(box);
+  host.confirmAnswer = true;
+  n = p.stateCalls();
+  await p.click('[data-action="autokeys"]');
+  assert.equal(hostCalls(p.cep, 'autokeys').length, 1);
+  assert.equal(host.confirms.length, 1);
+  assert.match(host.confirms[0], /Title/);
+  assert.equal(p.status().textContent, 'Nothing to key: those layers are in for their whole time.');
+  assert.ok(p.status().classList.contains('info') && !p.status().classList.contains('error'), 'a note, not an error');
+  assert.equal(switchOf(title).numKeys, 0);
+  assert.deepEqual(p.rows()[0], { name: 'Title', on: true, keyed: false, selected: false, locked: false });
+  assert.ok(p.stateCalls() > n, 'refreshed after Auto Keys');
+  assert.deepEqual(host.alerts, []);
+});
+
+test('the host\'s answers: ok clears the status line, ok:<note> is a note, anything else an error', async () => {
+  const host = createHost();
+  const { comp, title } = scene(host);
+  const p = await openPanel(host);
+  let answer;
+  p.cep.reply = (script) => (script.includes('run("create"') ? answer : undefined);
+  comp.select(title);
+  answer = 'ok:In Box keyed from the animation of Title.';
+  await p.click('[data-action="create"]');
+  assert.equal(p.status().textContent, 'In Box keyed from the animation of Title.');
+  assert.equal(p.status().className, 'status info');
+  answer = 'ok';
+  await p.click('[data-action="create"]');
+  assert.equal(p.status().textContent, '');
+  assert.equal(p.status().className, 'status');
+  answer = 'Something went wrong: boom (line 1)';
+  await p.click('[data-action="create"]');
+  assert.equal(p.status().textContent, 'Something went wrong: boom (line 1)');
+  assert.equal(p.status().className, 'status error');
+  answer = '';
+  await p.click('[data-action="create"]');
+  assert.equal(p.status().textContent, 'After Effects did not respond.');
+  assert.equal(p.status().className, 'status error');
+});
+
+test('the list is polled about once a second, one request at a time, and never while an action runs', async () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const p = await openPanel(host);
+  assert.equal(p.timers.length, 1);
+  assert.equal(p.timers[0].ms, 1000);
+  assert.equal(p.stateCalls(), 1, 'asked once the script is loaded');
+  comp.select(title, sub);
+  await p.click('[data-action="create"]');
+  comp.select();
+  await p.poll();
+  assert.equal(p.note(), 'Select a box, or one of its layers.', 'selection changes show up on the next tick');
+  comp.select(title);
+  await p.poll();
+  assert.deepEqual(p.rows().map((r) => r.name), ['Title', 'Subtitle']);
+
+  // A tick, or focus, while a request is out: one more once it's back.
+  let n = p.stateCalls();
+  p.timers[0].fn();
+  p.timers[0].fn();
+  assert.equal(p.stateCalls(), n + 1, 'a second tick waits for the answer');
+  p.w.dispatchEvent(new p.w.Event('focus'));
+  assert.equal(p.stateCalls(), n + 1, 'so does focus');
+  await p.settle();
+  assert.equal(p.stateCalls(), n + 2, 'and asks again once the answer is back');
+
+  // Focus refreshes.
+  comp.select();
+  p.w.dispatchEvent(new p.w.Event('focus'));
+  await p.settle();
+  assert.equal(p.note(), 'Select a box, or one of its layers.');
+
+  // Nothing while an action runs; one refresh when it's done.
+  comp.select(title);
+  n = p.stateCalls();
+  p.$('[data-action="off"]').click();
+  p.timers[0].fn();
+  p.w.dispatchEvent(new p.w.Event('focus'));
+  assert.equal(p.stateCalls(), n, 'paused while the action runs');
+  await p.settle();
+  assert.equal(p.stateCalls(), n + 1, 'one refresh after it');
+  assert.equal(p.rows()[0].on, false);
+
+  // Not while you're working in After Effects (pointer away, panel not
+  // focused): polling then could get in the way of a RAM preview. Coming
+  // back to the panel refreshes.
+  p.w.document.documentElement.dispatchEvent(new p.w.MouseEvent('mouseleave'));
+  n = p.stateCalls();
+  await p.poll();
+  assert.equal(p.stateCalls(), n, 'not polled while the pointer is away');
+  p.w.document.documentElement.dispatchEvent(new p.w.MouseEvent('mouseenter'));
+  await p.settle();
+  assert.equal(p.stateCalls(), n + 1, 'refreshed when the pointer comes back');
+
+  // A hidden panel isn't polled; showing it refreshes.
+  Object.defineProperty(p.w.document, 'hidden', { configurable: true, get: () => true });
+  n = p.stateCalls();
+  await p.poll();
+  assert.equal(p.stateCalls(), n);
+  delete p.w.document.hidden;
+  p.w.document.dispatchEvent(new p.w.Event('visibilitychange'));
+  await p.settle();
+  assert.equal(p.stateCalls(), n + 1);
+
+  // Nor is a closed section; opening it refreshes.
+  await p.click('#layers > .head');
+  assert.ok(!p.$('#layers').classList.contains('open'));
+  n = p.stateCalls();
+  comp.select(sub);
+  await p.poll();
+  assert.equal(p.stateCalls(), n);
+  await p.click('#layers > .head');
+  assert.equal(p.stateCalls(), n + 1);
+  assert.deepEqual(p.rows().map((r) => r.selected), [false, true]);
+
+  // An answer that took long spaces out the next polls (at most ~20% busy).
+  p.cep.reply = (script) => {
+    if (script.includes('run("state"')) p.clock.now += 800;
+    return undefined;
+  };
+  await p.poll();
+  n = p.stateCalls();
+  await p.poll();
+  assert.equal(p.stateCalls(), n, 'skipped: the last answer took 0.8 s');
+  await p.poll();
+  await p.poll();
+  assert.equal(p.stateCalls(), n, 'still skipped 3 s later');
+  await p.poll();
+  assert.equal(p.stateCalls(), n + 1, 'asked again 4 s later');
+  assert.deepEqual(host.alerts, []);
+});
+
+test('the Layers section says what to select, when a box needs converting, and when it has no layers', async () => {
+  const { host, comp, box, title } = oldScene('AutoBox-2.0.1.jsx');
+  const p = await openPanel(host);
+  comp.select();
+  await p.poll();
+  assert.equal(p.note(), 'Select a box, or one of its layers.');
+  assert.deepEqual(p.rows(), []);
+  comp.select(title);
+  await p.poll();
+  assert.equal(p.note(), 'Made with an older AutoBox — Apply to Box converts it.');
+  assert.deepEqual(p.rows(), []);
+  assert.equal(p.$('#layers-box').textContent, '');
+  comp.select(box);
+  await p.poll();
+  assert.equal(p.note(), 'Made with an older AutoBox — Apply to Box converts it.');
+
+  // A box without layers.
+  const q = await layersPanel();
+  q.comp.select(q.title, q.sub);
+  await q.p.click('[data-action="remove"]');
+  assert.deepEqual(q.host.alerts, []);
+  assert.deepEqual(listNames(q.box), []);
+  assert.equal(q.p.note(), 'Select a box, or one of its layers.', 'its layers are in no box now');
+  q.comp.select(q.box);
+  await q.p.poll();
+  assert.equal(q.p.$('#layers-box').textContent, 'AutoBox 1');
+  assert.deepEqual(q.p.rows(), []);
+  assert.equal(q.p.note(), 'No layers yet: select the box and some layers, then Add to Box.');
+
+  // A state the panel can't read is shown in the section, not the status line.
+  q.p.cep.reply = (script) => (script.includes('run("state"') ? 'Something went wrong: boom' : undefined);
+  await q.p.poll();
+  assert.equal(q.p.note(), 'Could not read the box: Something went wrong: boom');
+  assert.ok(q.p.$('#layers-note').classList.contains('error'));
+  assert.equal(q.p.status().textContent, '');
+});
+
+test('Layers rows ask for Enter and Space only for keyboard users', async () => {
+  const { p } = await layersPanel();
+  const last = () => JSON.parse(p.cep.keyInterest[p.cep.keyInterest.length - 1] || '[]').map((k) => k.keyCode);
+  const sw = p.row('Title').querySelector('.switch');
+  p.w.document.dispatchEvent(new p.w.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+  sw.focus();
+  assert.ok(last().includes(13) && last().includes(32) && last().includes(9), 'Enter, Space and Tab');
+  sw.blur();
+  assert.equal(p.cep.keyInterest[p.cep.keyInterest.length - 1], '');
+
+  const name = p.row('Subtitle').querySelector('.pick');
+  name.dispatchEvent(p.mouse('mousedown', 1));
+  name.focus();
+  assert.deepEqual([...new Set(last())], [9], 'after a mouse click only Tab: Space previews in After Effects');
+  name.blur();
 });

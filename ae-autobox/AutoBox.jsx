@@ -3064,15 +3064,25 @@
     // The box the selection points at, as JSON: its layers, each with its
     // switch at the current time. Never asks anything.
     function panelState() {
-        var comp = app.project ? app.project.activeItem : null, box = null, i;
+        var comp = app.project ? app.project.activeItem : null, box = null, i, j;
         if (!(comp instanceof CompItem)) return '{"box":null}';
         var sel = comp.selectedLayers;
+        if (!sel.length) return '{"box":null}';
         for (i = 0; i < sel.length && !box; i++) {
             if (isCurrentBox(sel[i])) box = sel[i];
         }
-        for (i = 0; i < sel.length && !box; i++) {
-            var boxes = boxesOf(comp, sel[i]);
-            if (boxes.length) box = boxes[0];
+        // The panel asks about once a second: one pass over the comp's boxes.
+        if (!box) {
+            var picked = {};
+            for (i = 0; i < sel.length; i++) picked[sel[i].index] = true;
+            for (i = 1; i <= comp.numLayers && !box; i++) {
+                var b = comp.layer(i);
+                if (picked[b.index] || !isCurrentBox(b)) continue;
+                var listed = listOf(b);
+                for (j = 0; j < listed.length && !box; j++) {
+                    if (picked[listed[j].index]) box = b;
+                }
+            }
         }
         if (!box) {
             for (i = 0; i < sel.length; i++) {
@@ -3089,14 +3099,21 @@
         return '{"box":{"index":' + box.index + ',"name":' + quote(box.name) + ',"layers":[' + rows.join(",") + ']}}';
     }
 
-    // Flip layer number `index`'s switch at the current time (a row of the
-    // panel's list).
-    function toggleSwitch(s, input) {
+    // The layer a row of the panel's list stands for: number `index`, as long
+    // as it's still the layer of that name (layers may have moved since).
+    function rowLayer(input) {
         var comp = app.project ? app.project.activeItem : null;
         var n = input ? parseInt(input.index, 10) : 0;
-        if (!(comp instanceof CompItem) || !(n >= 1 && n <= comp.numLayers)) return;
+        if (!(comp instanceof CompItem) || !(n >= 1 && n <= comp.numLayers)) return null;
         var layer = comp.layer(n);
-        if (!boxesOf(comp, layer).length) return;
+        if (input.name !== undefined && input.name !== null && String(input.name) != layer.name) return null;
+        return layer;
+    }
+
+    // Flip a layer's switch at the current time (a row of the panel's list).
+    function toggleSwitch(s, input) {
+        var comp = app.project ? app.project.activeItem : null, layer = rowLayer(input);
+        if (!layer || !boxesOf(comp, layer).length) return "The layers changed: pick again from the refreshed list.";
         if (layer.locked) return "Unlock " + layer.name + " to change its In Box switch.";
         app.beginUndoGroup("AutoBox: In Box");
         try {
@@ -3106,13 +3123,12 @@
         }
     }
 
-    // Select layer number `index` (a name in the panel's list).
+    // Select a layer (a name in the panel's list).
     function pickLayer(s, input) {
-        var comp = app.project ? app.project.activeItem : null;
-        var n = input ? parseInt(input.index, 10) : 0;
-        if (!(comp instanceof CompItem) || !(n >= 1 && n <= comp.numLayers)) return;
+        var comp = app.project ? app.project.activeItem : null, layer = rowLayer(input);
+        if (!layer) return "The layers changed: pick again from the refreshed list.";
         deselectAll(comp);
-        comp.layer(n).selected = true;
+        layer.selected = true;
     }
 
     function releaseBoxes() {

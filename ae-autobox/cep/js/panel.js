@@ -5,6 +5,11 @@
  * CEP's evalScript bridge, so this panel and the ScriptUI panel share the
  * same engine. Settings and twirl states are kept in localStorage.
  *
+ * The Layers section lists the layers of the box the selection points at,
+ * with their In Box switches. It asks After Effects for that state after
+ * every action, when the panel gets focus, and about once a second while it
+ * shows (one request at a time, none while an action runs).
+ *
  * Controls follow After Effects: blue "hot text" numbers you drag left/right
  * (Shift = x10, Ctrl/Cmd = x0.1) or click to type, sliders you twirl open,
  * angle dials and color swatches. They set the starting look of new boxes;
@@ -19,6 +24,14 @@
   var TWIRL_KEY = 'braised.autobox.twirls';
   var ANCHORS = ['Top Left', 'Top', 'Top Right', 'Left', 'Center', 'Right', 'Bottom Left', 'Bottom', 'Bottom Right'];
   var DRAG_THRESHOLD = 3;
+  var POLL_MS = 1000;
+  // Row clicks: quick, so no "Working..." flash in the status line.
+  var QUIET = { toggle: true, pick: true };
+  var LAYER_NOTES = {
+    none: 'Select a box, or one of its layers.',
+    outdated: 'Made with an older AutoBox \u2014 Apply to Box converts it.',
+    empty: 'No layers yet: select the box and some layers, then Add to Box.'
+  };
 
   // Keep in sync with DEFAULTS in AutoBox.jsx (checked by the test suite).
   var DEFAULTS = {
@@ -31,8 +44,7 @@
     radius: 16,
     minWidth: 0,
     minHeight: 0,
-    ignoreHidden: 1,
-    smartAnimate: 1,
+    followAll: 0,
     growFrom: 1,
     whenEmpty: 1,
     morphTime: 0.4,
@@ -50,8 +62,8 @@
 
   // Which settings each section's Reset restores.
   var GROUPS = {
-    box: ['padding', 'extraTop', 'extraRight', 'extraBottom', 'extraLeft', 'radius', 'minWidth', 'minHeight', 'anchor', 'ignoreHidden'],
-    animation: ['smartAnimate', 'growFrom', 'whenEmpty', 'morphTime', 'morphEase'],
+    box: ['padding', 'extraTop', 'extraRight', 'extraBottom', 'extraLeft', 'radius', 'minWidth', 'minHeight', 'anchor'],
+    animation: ['followAll', 'growFrom', 'whenEmpty', 'morphTime', 'morphEase'],
     fill: ['fillType', 'fillColor', 'fillAngle', 'fillOpacity'],
     stroke: ['strokeType', 'strokeColor', 'strokeAngle', 'strokeWidth', 'strokeOpacity']
   };
@@ -61,17 +73,22 @@
   var twirls = loadTwirls();
   var hostReady = false;
   var busy = false;
+  // The Layers section's requests: one at a time (`again` asks for another
+  // once it's back), how long the last one took, and the last answer shown.
+  var layerQuery = { pending: false, again: false, done: 0, cost: 0, shown: null, timer: null, inUse: false };
 
   function copy(obj) {
     return JSON.parse(JSON.stringify(obj));
   }
 
   // Only keys in DEFAULTS are read back: settings older versions saved
-  // (layout, gap, fillColor2...) are dropped, and the next save forgets them.
+  // (layout, gap, fillColor2, ignoreHidden...) are dropped, and the next save
+  // forgets them. 3.0's Smart Animate off becomes Follow Every Frame on.
   function load() {
     var s = copy(DEFAULTS);
     try {
       var saved = JSON.parse(window.localStorage.getItem(STORAGE_KEY) || '{}');
+      if (saved.followAll === undefined && saved.smartAnimate === 0) saved.followAll = 1;
       Object.keys(DEFAULTS).forEach(function (k) {
         var v = saved[k];
         var ok = Array.isArray(DEFAULTS[k]) ?
@@ -184,25 +201,44 @@
       hostReady = /^\d+\.\d+/.test(result);
       if (hostReady) {
         setStatus('');
+        startPolling();
         if (done) done();
+        else refreshLayers();
       } else {
         setStatus('Could not load the AutoBox script into After Effects (' + result + ').', 'error');
       }
     });
   }
 
-  function run(action) {
+  // The host gets the settings, plus what the action needs ({ index: n }).
+  function hostCall(action, extra) {
+    var input = settings;
+    if (extra) {
+      input = copy(settings);
+      Object.keys(extra).forEach(function (k) { input[k] = extra[k]; });
+    }
+    return '$.global.AutoBoxHost.run(' + JSON.stringify(action) + ', ' + JSON.stringify(input) + ')';
+  }
+
+  // "ok", "ok:" + a note for the status line, or what went wrong.
+  function report(result) {
+    if (result === 'ok') setStatus('');
+    else if (result.indexOf('ok:') === 0) setStatus(result.slice(3), 'info');
+    else setStatus(result || 'After Effects did not respond.', 'error');
+  }
+
+  function run(action, extra) {
     if (busy) return;
     if (!hostReady) {
-      loadHost(function () { run(action); });
+      loadHost(function () { run(action, extra); });
       return;
     }
     busy = true;
-    setStatus('Working\u2026');
-    evalHost('$.global.AutoBoxHost.run(' + JSON.stringify(action) + ', ' + JSON.stringify(settings) + ')', function (result) {
+    if (!QUIET[action]) setStatus('Working\u2026');
+    evalHost(hostCall(action, extra), function (result) {
       busy = false;
-      if (result === 'ok') setStatus('');
-      else setStatus(result || 'After Effects did not respond.', 'error');
+      report(result);
+      refreshLayers(true);
     });
   }
 
@@ -471,6 +507,164 @@
   }
 
   // ---------------------------------------------------------------------
+  // Layers: the box's list, with each layer's In Box switch
+  // ---------------------------------------------------------------------
+  function layersOpen() {
+    return $('#layers').classList.contains('open');
+  }
+
+  // Ask After Effects for the list. `force` redraws it even if the answer
+  // hasn't changed. Skipped while an action runs (it refreshes when done),
+  // while the panel is hidden and while the section is closed.
+  function refreshLayers(force) {
+    if (force) layerQuery.shown = null;
+    if (!hostReady || busy || document.hidden || !layersOpen()) return;
+    if (layerQuery.pending) {
+      layerQuery.again = true;
+      return;
+    }
+    layerQuery.pending = true;
+    var started = Date.now();
+    evalHost(hostCall('state'), function (result) {
+      layerQuery.pending = false;
+      layerQuery.done = Date.now();
+      layerQuery.cost = layerQuery.done - started;
+      // Asked again meanwhile, or an action started: this answer is old.
+      if (layerQuery.again || busy) {
+        layerQuery.again = false;
+        refreshLayers();
+        return;
+      }
+      showLayers(result);
+    });
+  }
+
+  // About once a second while you're using the panel (the pointer is over
+  // it, or it has focus): never in the background, so it can't get in the
+  // way of a RAM preview. Slower if After Effects takes long to answer.
+  function poll() {
+    if (!layerQuery.inUse && !document.hasFocus()) return;
+    if (layerQuery.pending || Date.now() - layerQuery.done < layerQuery.cost * 4) return;
+    refreshLayers();
+  }
+
+  function startPolling() {
+    if (layerQuery.timer === null) layerQuery.timer = window.setInterval(poll, POLL_MS);
+  }
+
+  function showLayers(result) {
+    if (result === layerQuery.shown) return;
+    layerQuery.shown = result;
+    var state = null;
+    try {
+      state = JSON.parse(result);
+    } catch (e) {}
+    if (!state || typeof state !== 'object') state = { box: null, error: result || 'After Effects did not respond.' };
+    renderLayers(state);
+  }
+
+  function renderLayers(state) {
+    var box = state.box || null, layers = (box && box.layers) || [];
+    var list = $('#layer-list'), note = $('#layers-note'), name = $('#layers-box');
+    name.textContent = box ? box.name : '';
+    name.title = box ? box.name : '';
+    // Rows are kept per layer index, so a focused switch keeps its focus.
+    var rows = {};
+    each('.layer', function (row) { rows[row.getAttribute('data-index')] = row; }, list);
+    layers.forEach(function (layer, i) {
+      var row = rows[layer.index] || layerRow();
+      delete rows[layer.index];
+      updateRow(row, layer);
+      if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
+    });
+    Object.keys(rows).forEach(function (k) { list.removeChild(rows[k]); });
+    note.textContent = state.error ? 'Could not read the box: ' + state.error :
+      box ? (layers.length ? '' : LAYER_NOTES.empty) : LAYER_NOTES[state.outdated ? 'outdated' : 'none'];
+    note.className = 'note' + (state.error ? ' error' : '');
+    note.hidden = !note.textContent;
+  }
+
+  function layerRow() {
+    var row = document.createElement('li');
+    row.className = 'layer';
+    var key = document.createElement('span');
+    key.className = 'key';
+    key.setAttribute('aria-hidden', 'true');
+    var sw = document.createElement('button');
+    sw.type = 'button';
+    sw.className = 'switch';
+    sw.setAttribute('role', 'switch');
+    var pick = document.createElement('button');
+    pick.type = 'button';
+    pick.className = 'pick';
+    row.appendChild(key);
+    row.appendChild(sw);
+    row.appendChild(pick);
+    return row;
+  }
+
+  function updateRow(row, layer) {
+    var sw = $('.switch', row), pick = $('.pick', row), locked = !!layer.locked;
+    row.setAttribute('data-index', String(layer.index));
+    row.setAttribute('data-name', layer.name);
+    row.classList.toggle('selected', !!layer.selected);
+    row.classList.toggle('keyed', !!layer.keyed);
+    row.classList.toggle('locked', locked);
+    $('.key', row).title = layer.keyed ? 'The In Box switch has keyframes' : '';
+    sw.setAttribute('aria-checked', layer.on ? 'true' : 'false');
+    sw.setAttribute('aria-label', layer.name + ': In Box' + (layer.keyed ? ' (keyframed)' : ''));
+    sw.title = locked ? layer.name + ' is locked' :
+      'In Box at the current time: ' + (layer.on ? 'on' : 'off') + '. Click to switch it ' + (layer.on ? 'off' : 'on') + ' here';
+    sw.disabled = locked;
+    pick.textContent = layer.name;
+    pick.title = locked ? layer.name + ' is locked' : 'Select ' + layer.name;
+    pick.disabled = locked;
+    if (layer.selected) pick.setAttribute('aria-current', 'true');
+    else pick.removeAttribute('aria-current');
+  }
+
+  // A row's switch or name: flip the switch (shown at once, then confirmed
+  // by the refresh), or select the layer.
+  function rowAction(b) {
+    var row = b.closest('.layer');
+    if (!row || b.disabled || busy) return;
+    // The name too: if the layers moved since the list was drawn, the host
+    // says so instead of acting on whatever layer now has that index.
+    var which = { index: parseInt(row.getAttribute('data-index'), 10), name: row.getAttribute('data-name') };
+    if (b.classList.contains('switch')) {
+      b.setAttribute('aria-checked', b.getAttribute('aria-checked') === 'true' ? 'false' : 'true');
+      run('toggle', which);
+    } else if (b.classList.contains('pick')) {
+      run('pick', which);
+    }
+  }
+
+  function bindLayers() {
+    var list = $('#layer-list');
+    list.addEventListener('click', function (e) {
+      var b = e.target.closest('button');
+      if (b && list.contains(b)) rowAction(b);
+    });
+    list.addEventListener('keydown', function (e) {
+      var b = e.target.closest('button');
+      if (b && list.contains(b) && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault();
+        rowAction(b);
+      }
+    });
+    window.addEventListener('focus', function () { refreshLayers(); });
+    // Coming back to the panel after selecting something in After Effects.
+    document.documentElement.addEventListener('mouseenter', function () {
+      layerQuery.inUse = true;
+      refreshLayers();
+    });
+    document.documentElement.addEventListener('mouseleave', function () { layerQuery.inUse = false; });
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) refreshLayers();
+    });
+  }
+
+  // ---------------------------------------------------------------------
   // Everything else
   // ---------------------------------------------------------------------
   function bindControls() {
@@ -505,6 +699,8 @@
         twirls[box.getAttribute('data-twirl')] = !box.classList.contains('open');
         saveTwirls();
         render();
+        // The list isn't kept up to date while closed.
+        if (box.id === 'layers') refreshLayers(true);
       }
       el.addEventListener('click', function (e) {
         if (e.target.closest('.reset')) return;
@@ -539,8 +735,9 @@
 
   // ---------------------------------------------------------------------
   // Keyboard: CEP sends keys to After Effects unless a text field has focus.
-  // While a value, section header or Reset link has focus, ask for the few
-  // keys the panel uses; everything else (Space to preview...) stays with AE.
+  // While a value, section header, Reset link, button or checkbox has focus,
+  // ask for the few keys the panel uses; everything else (Space to
+  // preview...) stays with AE.
   // ---------------------------------------------------------------------
   var KEY_CODES = /Mac/.test(navigator.platform) ?
     { Enter: [36, 76], Space: [49], Tab: [48], Left: [123], Right: [124], Down: [125], Up: [126] } :
@@ -563,8 +760,7 @@
       document.addEventListener('focusin', function (e) {
         var t = e.target, names = null, keyboard = !document.body.classList.contains('pointer');
         if (t.classList && t.classList.contains('hot')) names = ['Enter', 'Tab', 'Left', 'Right', 'Up', 'Down'];
-        else if (t.matches && t.matches('.fx > .head, .reset, .twirl')) names = keyboard ? ['Enter', 'Space', 'Tab'] : ['Tab'];
-        else if (t.matches && t.matches('button, input[type="checkbox"]')) names = ['Tab'];
+        else if (t.matches && t.matches('.fx > .head, .reset, .twirl, button, input[type="checkbox"]')) names = keyboard ? ['Enter', 'Space', 'Tab'] : ['Tab'];
         cep.registerKeyEventsInterest(names ? keyInterest(names) : '');
       });
       document.addEventListener('focusout', function () { cep.registerKeyEventsInterest(''); });
@@ -660,6 +856,7 @@
     cep.addEventListener('com.adobe.csxs.events.ThemeColorChanged', applyTheme);
   }
   bindControls();
+  bindLayers();
   bindKeyboard();
   render();
   loadHost();
