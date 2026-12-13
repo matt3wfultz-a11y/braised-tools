@@ -256,6 +256,11 @@
         '  var key = "g" + T;',
         '  if (m.cache[key]) return m.cache[key];',
         '  var sr = ab_rect(m, T), xs = [sr.left, sr.left + sr.width], ys = [sr.top, sr.top + sr.height];',
+        // An empty box in this one adds nothing (its stroke alone would).
+        '  if (m.box) {',
+        '    var core = m.L.sourceRectAtTime(T - m.L.startTime, false);',
+        '    if (core.width < 0.01 && core.height < 0.01) xs = ys = [0, 0];',
+        '  }',
         '  var g = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };',
         '  for (var k = 0; k < 4; k++) {',
         '    var p = ab_toBox(m, T, xs[k % 2], ys[Math.floor(k / 2)]);',
@@ -469,16 +474,17 @@
         '  return runs;',
         '}',
         // Switched on at a: borrow a move that's under way or starts within Morph
-        // Time (its curve, measured where it ends; a fade finds the box there);
+        // Time and ends before the switch goes off (its curve, measured where it
+        // ends; a fade finds the box there);
         // otherwise morph over Morph Time to where it is (or lands, if it jumps
         // right then).
         'function ab_switchOn(m, mv, a, b) {',
         '  var mt = ab_mt(a), T = a, i;',
         '  for (i = 0; i < mv.length; i++) {',
         '    var v = mv[i];',
-        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
+        '    if (v.s <= a + mt && v.e > a + AB_HALF && v.e <= b + AB_HALF && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
         '  }',
-        '  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF) T = Math.max(T, mv[i].e);',
+        '  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF && mv[i].e - mv[i].s < AB_HALF) T = Math.max(T, mv[i].e);',
         '  return ab_ev(m, 0, a, null, T);',
         '}',
         // The member's in/out intervals [{ a, enter, b, leave }] and the moves the box
@@ -496,8 +502,13 @@
         '    if (m.live) continue;',
         '    for (j = 0; j < m.mv.length; j++) {',
         '      var v = m.mv[j];',
-        '      if (v === ev.mv || v.s <= a + AB_HALF || v.s >= b - AB_HALF || !ab_moved(m, v)) continue;',
-        '      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, v.s, v, v.e));',
+        // (A move under way as it switches on that goes on after the one it
+        // borrowed, like a slide longer than its fade, takes it the rest of
+        // the way.)
+        // (A move that runs on after it switches off is it leaving: not followed.)
+        '      if (v === ev.mv || v.s >= b - AB_HALF || v.e > b + AB_HALF || !ab_moved(m, v)) continue;',
+        '      if (v.s <= a + AB_HALF && v.e <= Math.max(a, ev.mv ? ev.e : a) + AB_HALF) continue;',
+        '      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, Math.max(a, v.s), v, v.e));',
         '    }',
         '  }',
         '  return ab_jitter(m, tl);',
@@ -1278,10 +1289,12 @@
         '  var members = ab_members(), out = [], i, j;',
         '  ab_analyse(members);',
         '  for (i = 0; i < members.length; i++) {',
-        '    var segs = members[i].auto.segs, sw = [];',
+        '    var m = members[i], segs = m.auto.segs, sw = [];',
         '    for (j = 0; j < segs.length; j++) {',
         '      sw.push(segs[j].a + ",1");',
-        '      if (segs[j].b < 1e8) sw.push(segs[j].b + ",0");',
+        // Its out point ends it anyway; leaving the moment it's in, it's in
+        // for that frame.
+        '      if (segs[j].b < 1e8 && segs[j].b < m.lout - AB_HALF) sw.push(Math.max(segs[j].b, segs[j].a + AB_FD) + ",0");',
         '    }',
         '    out.push(members[i].i + ":" + sw.join(";"));',
         '  }',
@@ -2484,6 +2497,7 @@
             ensureControls(box, DEFAULTS, comp.time);
             findControl(box, "Follow Every Frame").property(1).setValue(follow);
             addToList(box, members);
+            orderControls(box);
             for (i = 0; i < members.length; i++) ensureSwitch(members[i]);
             rigBox(box);
             if (!follow) {
@@ -2528,8 +2542,9 @@
         carryKeys(box, "Stroke Opacity", item(s.strokeType == 1 ? "Stroke" : "Gradient Stroke", "ADBE Vector Stroke Opacity"));
         paintBox(box, s);
 
-        for (i = 0; i < OLD_CONTROLS.length; i++) {
-            var effect = findControl(box, OLD_CONTROLS[i]);
+        var gone = OLD_CONTROLS.concat(V30_CONTROLS);
+        for (i = 0; i < gone.length; i++) {
+            var effect = findControl(box, gone[i]);
             if (effect) effect.remove();
         }
         ensureControls(box, DEFAULTS, t);
@@ -2538,8 +2553,28 @@
             if (isUsable(all[i])) layers.push(all[i]);
         }
         addToList(box, layers);
+        orderControls(box);
         for (i = 0; i < layers.length; i++) ensureSwitch(layers[i]);
         rigBox(box, homesOf(comp, box, layers));
+    }
+
+    // A converted box's Effect Controls in the usual order: the controls,
+    // then its list.
+    function orderControls(box) {
+        var fx = box.property("ADBE Effect Parade"), n = 0, i;
+        for (i = 0; i < CONTROLS.length; i++) {
+            var e = findControl(box, CONTROLS[i].name);
+            if (!e) continue;
+            n++;
+            if (e.propertyIndex != n) e.moveTo(n);
+        }
+        var list = listControls(box);
+        for (i = 0; i < list.length; i++) {
+            n++;
+            if (list[i].propertyIndex != n) list[i].moveTo(n);
+            list = listControls(box);
+        }
+        return fx;
     }
 
     // Ask before converting boxes made by an older AutoBox. Returns, for each
@@ -2722,7 +2757,14 @@
         // Boxes selected along with their layers: take the layers off those
         // boxes only; otherwise off every box that lists them.
         for (i = 0; i < sel.length; i++) {
-            if (isCurrentBox(sel[i])) targets.push(sel[i]);
+            if (!isCurrentBox(sel[i])) continue;
+            var listed = listOf(sel[i]);
+            for (j = 0; j < sel.length; j++) {
+                if (containsLayer(listed, sel[j])) {
+                    targets.push(sel[i]);
+                    break;
+                }
+            }
         }
         for (i = 0; i < sel.length; i++) {
             var layer = sel[i], boxes = [];
@@ -2795,6 +2837,17 @@
             picked[i].parent = dest[i];
             for (j = 0; j < riders.length; j++) unmatte(riders[j], owners[i]);
         }
+    }
+
+    // Names without repeats (a layer in two boxes is named once).
+    function uniqueNames(names) {
+        var out = [], seen = {};
+        for (var i = 0; i < names.length; i++) {
+            if (seen["_" + names[i]]) continue;
+            seen["_" + names[i]] = true;
+            out.push(names[i]);
+        }
+        return out;
     }
 
     // Take `box` off as layer's track matte.
@@ -2959,7 +3012,10 @@
         var fx = box.property("ADBE Effect Parade"), names = {};
         for (i = 0; i < CONTROLS.length; i++) names[CONTROLS[i].name] = true;
         for (i = 1; i <= fx.numProperties; i++) {
-            if (!names[fx.property(i).name] && fx.property(i).matchName != LIST_MATCH) out.push(box.name + ": the " + fx.property(i).name + " effect");
+            var e = fx.property(i);
+            // Its controls, its list and (when it's in a box) its own In Box switch.
+            if (names[e.name] || e.matchName == LIST_MATCH || (e.name == IN_BOX && e.matchName == CONTROL_MATCH.checkbox)) continue;
+            out.push(box.name + ": the " + e.name + " effect");
         }
         return out;
     }
@@ -3020,7 +3076,8 @@
             return jobs[jobs.length - 1];
         };
         for (i = 0; i < sel.length; i++) {
-            if (isCurrentBox(sel[i]) && !boxesOf(comp, sel[i]).length) {
+            // A selected box: all its layers (even when it's in a box itself).
+            if (isCurrentBox(sel[i])) {
                 var all = listOf(sel[i]);
                 for (j = 0; j < all.length; j++) {
                     if (!containsLayer(job(sel[i]).layers, all[j])) job(sel[i]).layers.push(all[j]);
@@ -3033,6 +3090,13 @@
             }
         }
         if (!jobs.length) {
+            for (i = 0; i < sel.length; i++) {
+                var old = isOutdated(sel[i]) ? sel[i] : ownerBox(sel[i]);
+                if (old && isOutdated(old)) {
+                    alert(old.name + " was made with an older AutoBox. Click Apply to Box to convert it first.", SCRIPT_NAME);
+                    return;
+                }
+            }
             alert("Select a box, or layers in a box, first.", SCRIPT_NAME);
             return;
         }
@@ -3054,6 +3118,7 @@
         } finally {
             app.endUndoGroup();
         }
+        keyed = uniqueNames(keyed);
         return "ok:" + (keyed.length ? "In Box keyed from the animation of " + keyed.join(", ") + "." :
             "Nothing to key: those layers are in for their whole time.");
     }
@@ -3212,7 +3277,7 @@
         } finally {
             app.endUndoGroup();
         }
-        if (kept.length) alert("Skipped (locked): " + kept.join(", ") + " — they keep their In Box switch.", SCRIPT_NAME);
+        if (kept.length) alert("Skipped (locked): " + uniqueNames(kept).join(", ") + " — they keep their In Box switch.", SCRIPT_NAME);
     }
 
     function showHelp() {

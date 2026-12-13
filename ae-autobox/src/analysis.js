@@ -340,10 +340,12 @@ function ab_suggest() {
   var members = ab_members(), out = [], i, j;
   ab_analyse(members);
   for (i = 0; i < members.length; i++) {
-    var segs = members[i].auto.segs, sw = [];
+    var m = members[i], segs = m.auto.segs, sw = [];
     for (j = 0; j < segs.length; j++) {
       sw.push(segs[j].a + ",1");
-      if (segs[j].b < 1e8) sw.push(segs[j].b + ",0");
+      // Its out point ends it anyway; leaving the moment it's in, it's in
+      // for that frame.
+      if (segs[j].b < 1e8 && segs[j].b < m.lout - AB_HALF) sw.push(Math.max(segs[j].b, segs[j].a + AB_FD) + ",0");
     }
     out.push(members[i].i + ":" + sw.join(";"));
   }

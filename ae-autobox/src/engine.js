@@ -129,6 +129,11 @@ function ab_geom(m, T) {
   var key = "g" + T;
   if (m.cache[key]) return m.cache[key];
   var sr = ab_rect(m, T), xs = [sr.left, sr.left + sr.width], ys = [sr.top, sr.top + sr.height];
+  // An empty box in this one adds nothing (its stroke alone would).
+  if (m.box) {
+    var core = m.L.sourceRectAtTime(T - m.L.startTime, false);
+    if (core.width < 0.01 && core.height < 0.01) xs = ys = [0, 0];
+  }
   var g = { l: Infinity, t: Infinity, r: -Infinity, b: -Infinity };
   for (var k = 0; k < 4; k++) {
     var p = ab_toBox(m, T, xs[k % 2], ys[Math.floor(k / 2)]);
@@ -344,16 +349,17 @@ function ab_runs(m) {
   return runs;
 }
 // Switched on at a: borrow a move that's under way or starts within Morph
-// Time (its curve, measured where it ends; a fade finds the box there);
+// Time and ends before the switch goes off (its curve, measured where it
+// ends; a fade finds the box there);
 // otherwise morph over Morph Time to where it is (or lands, if it jumps
 // right then).
 function ab_switchOn(m, mv, a, b) {
   var mt = ab_mt(a), T = a, i;
   for (i = 0; i < mv.length; i++) {
     var v = mv[i];
-    if (v.s <= a + mt && v.e > a + AB_HALF && v.s < b && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);
+    if (v.s <= a + mt && v.e > a + AB_HALF && v.e <= b + AB_HALF && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);
   }
-  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF) T = Math.max(T, mv[i].e);
+  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF && mv[i].e - mv[i].s < AB_HALF) T = Math.max(T, mv[i].e);
   return ab_ev(m, 0, a, null, T);
 }
 // The member's in/out intervals [{ a, enter, b, leave }] and the moves the box
@@ -371,8 +377,13 @@ function ab_timeline(m) {
     if (m.live) continue;
     for (j = 0; j < m.mv.length; j++) {
       var v = m.mv[j];
-      if (v === ev.mv || v.s <= a + AB_HALF || v.s >= b - AB_HALF || !ab_moved(m, v)) continue;
-      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, v.s, v, v.e));
+      // (A move under way as it switches on that goes on after the one it
+      // borrowed, like a slide longer than its fade, takes it the rest of
+      // the way.)
+      // (A move that runs on after it switches off is it leaving: not followed.)
+      if (v === ev.mv || v.s >= b - AB_HALF || v.e > b + AB_HALF || !ab_moved(m, v)) continue;
+      if (v.s <= a + AB_HALF && v.e <= Math.max(a, ev.mv ? ev.e : a) + AB_HALF) continue;
+      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, Math.max(a, v.s), v, v.e));
     }
   }
   return ab_jitter(m, tl);
