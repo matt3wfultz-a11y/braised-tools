@@ -1408,3 +1408,41 @@ test('a layer named with quotes, backslashes and accents is keyed and fitted lik
   near(cut(box, odd, 2), 0);
   assert.deepEqual(errors(box), []);
 });
+
+test('a stacked lower third sliding in and out (no fade) is keyed in, then out, wherever the box is made', () => {
+  // Title (60 tall) above Subtitle (36 tall), 100px apart: rising by 100 the
+  // Title passes over the Subtitle's spot, which isn't a swap.
+  for (const [dy, subDy] of [[100, 100], [60, 60], [150, 150], [-100, -100], [100, 0], [0, 100]]) {
+    for (const at of [0, 2, 0.75]) {
+      const host = createHost();
+      const { comp, title, sub } = scene(host);
+      if (dy) slide(title, [[0.5, 0, dy, smooth], [1, 0, 0], [4, 0, 0, smooth], [4.5, 0, dy]]);
+      if (subDy) slide(sub, [[0.7, 0, subDy, smooth], [1.2, 0, 0], [4.1, 0, 0, smooth], [4.6, 0, subDy]]);
+      comp.time = at;
+      const box = create(host, comp, [title, sub], { padding: 20, anchor: 1 });
+      const tag = `rise ${dy}/${subDy}, made at ${at}`;
+      if (dy) keyedAs(title, [[0, 0], [0.5, 1], [4, 0]], `${tag}: Title`);
+      else unkeyed(title, true, `${tag}: Title`);
+      if (subDy) keyedAs(sub, [[0, 0], [0.7, 1], [4.1, 0]], `${tag}: Subtitle`);
+      else unkeyed(sub, true, `${tag}: Subtitle`);
+      const b2 = box.boxCompBounds(2);
+      near([b2.l, b2.t, b2.r, b2.b], [180, 230, 620, 406], `${tag}: both in at 2`);
+      near(cut(box, title, 2) + cut(box, sub, 2), 0, `${tag}: nothing cut`);
+    }
+  }
+});
+
+test('Auto Keys after the box was made at 0:00, before the entrances: the same keys as made in place', () => {
+  for (const [dx, dy] of [[0, 200], [-400, 0], [0, 400]]) {
+    const host = createHost();
+    const { comp, title, sub } = scene(host);
+    sub.remove();
+    slide(title, [[0.5, dx, dy, smooth], [1, 0, 0], [4, 0, 0, smooth], [4.5, dx, dy]]);
+    const box = create(host, comp, [title], { padding: 20, anchor: 1 });
+    keyedAs(title, [[0, 0], [0.5, 1], [4, 0]], `from ${dx},${dy}: made at 0`);
+    comp.time = 2;
+    autoKeys(host, comp, box);
+    keyedAs(title, [[0, 0], [0.5, 1], [4, 0]], `from ${dx},${dy}: Auto Keys at 2`);
+    near(rect(box, 0.2).w, 0, 'nothing before it comes in');
+  }
+});

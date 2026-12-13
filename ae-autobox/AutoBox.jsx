@@ -1047,10 +1047,12 @@
         // moving in as it appears; in if it never really goes anywhere, or its
         // first big move hides it. Otherwise that move is ambiguous (coming in, or
         // leaving?). Then, in turn: the reading where it always comes back to the
-        // same spot; the pose where it was when the box was made; the pose nearer the
-        // other layers; the one inside the frame; and last, a layer that sat still
-        // for a second or more was already in. Moves over before its in point (a
-        // trimmed head) don't count: it appears where they left it.
+        // same spot; a box made before the layer's entrance (at 0:00, say), which
+        // finds it waiting; there and back again (out, in, out); the pose where it
+        // was when the box was made; the pose nearer the other layers; the one
+        // inside the frame; and last, a layer that sat still for a second or more
+        // was already in. Moves over before its in point (a trimmed head) don't
+        // count: it appears where they left it.
         'function ab_startsIn(m, mv, H) {',
         '  if (!ab_shownAt(m, m.lin)) return false;',
         '  var tr = [], i;',
@@ -1062,8 +1064,9 @@
         '  if (!ab_shownAt(m, first.e)) return true;',
         // A reveal by an animator that doesn't hide what it selects: read as coming in.
         '  if (first.reveal && !m.hide) return false;',
+        '  var a = true, b = true;',
         '  if (tr.length > 1) {',
-        '    var poses = [ab_geom(m, first.s0)], a = true, b = true, j;',
+        '    var poses = [ab_geom(m, first.s0)], j;',
         '    for (i = 0; i < tr.length; i++) poses.push(ab_geom(m, tr[i].e));',
         '    for (i = 0; i < poses.length; i++) {',
         '      for (j = i + 2; j < poses.length; j += 2) {',
@@ -1076,16 +1079,35 @@
         '    if (a && !b) return true;',
         '    if (b && !a) return false;',
         '  }',
-        '  d = ab_moreIn(m, ab_geom(m, first.s0), ab_geom(m, first.e), H);',
+        '  var gs = ab_geom(m, first.s0), ge = ab_geom(m, first.e);',
+        '  var own = AB_HOME ? ab_ownHome(m, gs, ge) : null, at = ab_homeTime(m, own);',
+        // Measured before it moved, and it moves within a second of appearing:
+        // that's its entrance, and the box was made before it (at 0:00, say). (And
+        // back where it came from, its second move is its exit.)
+        '  if (at !== null && at < first.s - AB_HALF && first.s - m.lin < 1) {',
+        '    if (tr.length == 2) m.exit = tr[1];',
+        '    return false;',
+        '  }',
+        // There and back to the same spot: out, in, out, unless the box was made
+        // away from the middle and it sat still for a second or more first, for
+        // longer than it stays in the middle (in, out, in again).
+        '  if (tr.length == 2 && (at !== null || !own)) {',
+        '    var back = (at === null || at < first.e - AB_HALF || at > tr[1].s + AB_HALF) && first.s - m.lin >= 1 && first.s - m.lin > tr[1].s - first.e;',
+        // (Out, in, out: its second move is its exit, wherever the box was made.)
+        '    if (!back) m.exit = tr[1];',
+        '    return back;',
+        '  }',
+        '  d = ab_moreIn(m, gs, ge, H);',
         '  if (d) return d < 0;',
         '  return first.s - m.lin >= 1;',
         '}',
         // Is pose ge more in than pose gs (1), less in (-1), or can't tell (0)? By
-        // where the layer was when the box was made, then nearness to the other
-        // layers (H), then how much is inside the frame.
-        'function ab_moreIn(m, gs, ge, H) {',
+        // where the layer was when the box was made (unless that was before it came
+        // in: noHome), then nearness to the other layers (H), then how much is
+        // inside the frame.
+        'function ab_moreIn(m, gs, ge, H, noHome) {',
         '  var fs, fe;',
-        '  if (AB_HOME) {',
+        '  if (AB_HOME && !noHome) {',
         '    var own = ab_ownHome(m, gs, ge);',
         '    fs = ab_onHome(gs, own);',
         '    fe = ab_onHome(ge, own);',
@@ -1104,7 +1126,7 @@
         '  if (fs - fe > 0.25) return -1;',
         '  return 0;',
         '}',
-        // The home written for this layer ([l, t, r, b, index, name]): the one with
+        // The home written for this layer ([l, t, r, b, index, name, time]): the one with
         // its name (its index tells apart layers of the same name), else the only
         // one of its size (renamed, or a text layer whose text was edited). null:
         // go by all of them. An index alone means nothing: layers move in the stack.
@@ -1128,6 +1150,15 @@
         '  }',
         '  return top >= 0.5 && top - next >= 0.1 ? best : null;',
         '}',
+        // When the layer's home was measured, if that's where its animation has it
+        // then: a snapshot of the animation, which a box made before the layer came
+        // in (or after it left) can't trust. null: no time, or the layer was laid
+        // out there before it was animated (box first, keys after), which can.
+        'function ab_homeTime(m, own) {',
+        '  if (!own || own.length < 7 || own[6] < m.lin - AB_HALF || own[6] > m.lout) return null;',
+        '  var g = ab_geom(m, own[6]), tol = function (a, b) { return Math.abs(a - b) <= 2 + 0.01 * Math.abs(own[2] - own[0]); };',
+        '  return tol(g.l, own[0]) && tol(g.t, own[1]) && tol(g.r, own[2]) && tol(g.b, own[3]) ? own[6] : null;',
+        '}',
         // Moving as it appears, it was on screen on its own home when the box was
         // made and moves off it: it was in, and is going.
         'function ab_leavesHome(m, gs, ge) {',
@@ -1137,20 +1168,26 @@
         '  return ab_onHome(gs, own) >= 0.75 && ab_onHome(ge, own) <= 0.25 && !ab_swap(gs, ge, own);',
         '}',
         // The layer was at pose `was` when the box was made, but its other pose `to`
-        // is right where another layer was then, and `was` isn't: a swap, so `to`
-        // is the pose that's in (the box was made before or after the swap).
+        // is right in another layer's slot then, and `was` isn't: a swap, so `to`
+        // is the pose that's in (the box was made before or after the swap). Only
+        // overlapping a neighbour isn't a swap: stacked lines that slide in together
+        // pass over each other's spots.
         'function ab_swap(was, to, own) {',
         '  var on = function (g) {',
-        '    var best = 0;',
         '    for (var i = 0; i < AB_HOME.length; i++) {',
         '      var h = AB_HOME[i];',
-        '      if (h === own) continue;',
-        '      var r = { l: h[0], t: h[1], r: h[2], b: h[3] };',
-        '      best = Math.max(best, ab_overlap(g, r) / Math.max(1e-9, Math.min(ab_area(g), ab_area(r))));',
+        '      if (h !== own && ab_slot(g, { l: h[0], t: h[1], r: h[2], b: h[3] })) return true;',
         '    }',
-        '    return best;',
+        '    return false;',
         '  };',
-        '  return on(to) >= 0.9 && on(was) < 0.9;',
+        '  return on(to) && !on(was);',
+        '}',
+        // Two rects in the same slot: the same row (sharing most of the taller
+        // one's height), lined up on the left, the right or the center.
+        'function ab_slot(g, r) {',
+        '  var hg = g.b - g.t, hr = r.b - r.t, tol = 2 + 0.05 * Math.max(g.r - g.l, r.r - r.l);',
+        '  if (Math.min(g.b, r.b) - Math.max(g.t, r.t) < 0.8 * Math.max(hg, hr)) return false;',
+        '  return Math.abs(g.l - r.l) <= tol || Math.abs(g.r - r.r) <= tol || Math.abs(g.l + g.r - r.l - r.r) / 2 <= tol;',
         '}',
         // How much of a rect lies on its home (or, without one, where any of the
         // layers were when the box was made).
@@ -1178,18 +1215,21 @@
         '  return ab_overlap(f, { l: 0, t: 0, r: thisComp.width, b: thisComp.height }) / Math.max(1e-9, ab_area(f));',
         '}',
         // A move that takes the member somewhere else entirely (clear of where it
-        // was, padding included), shows or hides it, or reveals its text.
+        // was: a slide by its own height reveals it through a matte), shows or
+        // hides it, or reveals its text.
         'function ab_trans(m, mv) {',
         '  if (mv.trans !== undefined) return mv.trans;',
         '  var ps = ab_shownAt(m, mv.s0), pe = ab_shownAt(m, mv.e);',
-        '  mv.trans = ps != pe || mv.reveal || ab_apart(ab_padded(ab_geom(m, mv.s0)), ab_geom(m, mv.e));',
+        '  mv.trans = ps != pe || mv.reveal || ab_apart(ab_geom(m, mv.s0), ab_geom(m, mv.e));',
         '  return mv.trans;',
         '}',
         // Where a member sits once it's in: for the others' "is it in?" question.
+        // Where its first big move takes it if it makes that move as it appears, or
+        // within a second of it, or appears with it; else where it appears.
         'function ab_home(m, mv) {',
         '  for (var i = 0; i < mv.length; i++) {',
         '    if (mv[i].e <= m.lin + AB_HALF || !ab_trans(m, mv[i])) continue;',
-        '    if (mv[i].s <= m.lin + AB_HALF || !ab_shownAt(m, m.lin)) return ab_geom(m, mv[i].e);',
+        '    if (mv[i].s < m.lin + 1 || !ab_shownAt(m, m.lin)) return ab_geom(m, mv[i].e);',
         '    break;',
         '  }',
         '  return ab_geom(m, m.lin);',
@@ -1221,9 +1261,10 @@
         '      }',
         '      continue;',
         '    }',
-        '    var ge = ab_geom(m, v.e), dir = ab_moreIn(m, ab_geom(m, v.s0), ge, H);',
+        '    var gs = ab_geom(m, v.s0), ge = ab_geom(m, v.e), at = AB_HOME ? ab_homeTime(m, ab_ownHome(m, gs, ge)) : null;',
+        '    var dir = ab_moreIn(m, gs, ge, H, at !== null && at < cur.a - AB_HALF);',
         '    var more = v.s < until - AB_HALF || (v.s <= until + AB_HALF ? dir >= 0 : dir > 0);',
-        '    if (!ab_shownAt(m, v.e) || ab_unreveal(m, v, rev) || (!more && ab_apart(ab_padded(last), ge))) {',
+        '    if (v === m.exit || !ab_shownAt(m, v.e) || ab_unreveal(m, v, rev) || (!more && ab_apart(ab_padded(last), ge))) {',
         // (Leaving the moment it's in: still in for that moment.)
         '      cur.b = Math.max(v.s, cur.a + AB_HALF);',
         '      cur.leave = v;',
@@ -1309,9 +1350,9 @@
     };
 
     // AB_HOME: where each layer was (in the box's space) when the box was
-    // made around it, as [l, t, r, b, layer index, layer name]. It settles
-    // whether a layer that sits still and then makes one big move is coming
-    // in or leaving. The engine finds a layer's own home by its name.
+    // made around it, as [l, t, r, b, layer index, layer name, time]. It
+    // settles whether a layer that sits still and then makes one big move is
+    // coming in or leaving. The engine finds a layer's own home by its name.
     function homeLine(home) {
         if (!home || !home.length) return "var AB_HOME = null;";
         var r = function (v) { return Math.round(v * 100) / 100; }, parts = [];
@@ -1378,9 +1419,9 @@
         return out.length ? out : null;
     }
 
-    // Where each of `layers` is now, in the box's space, with its index and
-    // name. A layer that isn't showing now (outside its in and out points,
-    // or transparent) has no home.
+    // Where each of `layers` is now, in the box's space, with its index,
+    // name and the time. A layer that isn't showing now (outside its in and
+    // out points, or transparent) has no home.
     function homesOf(comp, box, layers) {
         var out = [], t = comp.time;
         for (var i = 0; i < layers.length; i++) {
@@ -1388,7 +1429,7 @@
             try { if (L.property("ADBE Transform Group").property("ADBE Opacity").valueAtTime(t, false) <= 1) shown = false; } catch (err) {}
             if (!shown) continue;
             var b = measure(comp, box, [L], box);
-            if (b.r > b.l) out.push([b.l, b.t, b.r, b.b, L.index, L.name]);
+            if (b.r > b.l) out.push([b.l, b.t, b.r, b.b, L.index, L.name, t]);
         }
         return out;
     }
@@ -1752,11 +1793,24 @@
         return !sw || sw.valueAtTime(t, false) > 0;
     }
 
+    // Where the box's layers are in place, for Auto Keys: where they were
+    // when they were put in the box, and for any without one (hidden then, or
+    // listed by hand), where they are at the playhead.
+    function homesNow(comp, box) {
+        var kept = homeOf(rigParts(box).size.expression) || [], list = listOf(box), add = [], i, j;
+        for (i = 0; i < list.length; i++) {
+            var seen = false;
+            for (j = 0; j < kept.length && !seen; j++) seen = kept[j].length > 5 && kept[j][5] === list[i].name;
+            if (!seen) add.push(list[i]);
+        }
+        return kept.concat(homesOf(comp, box, add));
+    }
+
     // What Auto Keys reads from the animation of the box's layers:
     // { layer index: [[time, 1 on / 0 off], ...] }. One evaluation of the
     // analysis, in a temporary text layer's Source Text.
     function suggestSwitches(comp, box) {
-        var home = homeOf(rigParts(box).size.expression), out = {}, i, j, text = "", error = "";
+        var home = homesNow(comp, box), out = {}, i, j, text = "", error = "";
         var sel = comp.selectedLayers, temp = comp.layers.addText("");
         try {
             // At the bottom of the stack, so no layer's index shifts meanwhile.
