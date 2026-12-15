@@ -53,6 +53,25 @@ function ab_list() {
   }
   return out;
 }
+// Whether the lists of box L (and of the boxes on them) lead back to this box.
+function ab_loops(L) {
+  var todo = [L], seen = {}, n = 0, i, fx, X, Y;
+  while (todo.length && n++ < 50) {
+    X = todo.pop();
+    if (seen[X.index]) continue;
+    seen[X.index] = true;
+    try { fx = X("ADBE Effect Parade"); } catch (err) { continue; }
+    for (i = 1; i <= fx.numProperties; i++) {
+      try {
+        Y = fx(i)("ADBE Layer Control-0001");
+        if (!Y || Y.index == X.index) continue;
+        if (Y.index == AB_BOX.index) return true;
+        todo.push(Y);
+      } catch (err2) {}
+    }
+  }
+  return false;
+}
 // L and every layer above it.
 function ab_up(L) {
   var c = [L];
@@ -81,7 +100,12 @@ function ab_members() {
         lin: Math.min(a, b), lout: Math.max(a, b), box: ab_isBox(L), sw: ab_switch(L), cache: {}, own: [] };
       // A camera or light has no size to measure: leave it out.
       for (j = 0; j < chain.length; j++) ab_xf(chain[j], AB_IN);
-      L.sourceRectAtTime(0, false);
+      // A box listed here that lists this box back (Layer controls pointed by
+      // hand) would measure itself forever: leave it out. A layer that can't
+      // be measured, too (a box is measured soon enough).
+      if (m.box) {
+        if (ab_loops(L)) continue;
+      } else L.sourceRectAtTime(0, false);
       out.push(m);
     } catch (err) {}
   }

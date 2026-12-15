@@ -181,6 +181,25 @@
         '  }',
         '  return out;',
         '}',
+        // Whether the lists of box L (and of the boxes on them) lead back to this box.
+        'function ab_loops(L) {',
+        '  var todo = [L], seen = {}, n = 0, i, fx, X, Y;',
+        '  while (todo.length && n++ < 50) {',
+        '    X = todo.pop();',
+        '    if (seen[X.index]) continue;',
+        '    seen[X.index] = true;',
+        '    try { fx = X("ADBE Effect Parade"); } catch (err) { continue; }',
+        '    for (i = 1; i <= fx.numProperties; i++) {',
+        '      try {',
+        '        Y = fx(i)("ADBE Layer Control-0001");',
+        '        if (!Y || Y.index == X.index) continue;',
+        '        if (Y.index == AB_BOX.index) return true;',
+        '        todo.push(Y);',
+        '      } catch (err2) {}',
+        '    }',
+        '  }',
+        '  return false;',
+        '}',
         // L and every layer above it.
         'function ab_up(L) {',
         '  var c = [L];',
@@ -209,7 +228,12 @@
         '        lin: Math.min(a, b), lout: Math.max(a, b), box: ab_isBox(L), sw: ab_switch(L), cache: {}, own: [] };',
         // A camera or light has no size to measure: leave it out.
         '      for (j = 0; j < chain.length; j++) ab_xf(chain[j], AB_IN);',
-        '      L.sourceRectAtTime(0, false);',
+        // A box listed here that lists this box back (Layer controls pointed by
+        // hand) would measure itself forever: leave it out. A layer that can't
+        // be measured, too (a box is measured soon enough).
+        '      if (m.box) {',
+        '        if (ab_loops(L)) continue;',
+        '      } else L.sourceRectAtTime(0, false);',
         '      out.push(m);',
         '    } catch (err) {}',
         '  }',
@@ -1877,10 +1901,14 @@
     // analysis, in a temporary text layer's Source Text.
     function suggestSwitches(comp, box) {
         var home = homesNow(comp, box), out = {}, i, j, text = "", error = "";
-        var sel = comp.selectedLayers, temp = comp.layers.addText("");
+        var sel = comp.selectedLayers, temp = comp.layers.addText(""), at = 0;
         try {
-            // At the bottom of the stack, so no layer's index shifts meanwhile.
-            temp.moveAfter(comp.layer(comp.numLayers));
+            // At the bottom of the stack, so no layer's index shifts meanwhile
+            // (if it can't move, the indices are put right below).
+            if (temp.index < comp.numLayers) {
+                try { temp.moveAfter(comp.layer(comp.numLayers)); } catch (err3) {}
+            }
+            at = temp.index;
             var st = temp.property("ADBE Text Properties").property("ADBE Text Document");
             setExpression(st, buildAutoKeysProbe(box.index, home));
             try { text = String(st.valueAtTime(comp.time, false).text); } catch (err) { text = ""; }
@@ -1899,7 +1927,8 @@
                 var p = pairs[j].split(",");
                 if (p.length == 2) sw.push([parseFloat(p[0]), parseInt(p[1], 10)]);
             }
-            out[parseInt(parts[0], 10)] = sw;
+            var n = parseInt(parts[0], 10);
+            out[n > at ? n - 1 : n] = sw;
         }
         return out;
     }

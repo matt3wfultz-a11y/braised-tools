@@ -1494,3 +1494,15 @@ test('Freeze with no keys and When Empty: Collapse holds the last shape that had
     near([b.l, b.t, b.r, b.b], [180, 230, 620, 406], `held at ${t}`);
   }
 });
+
+test('two boxes pointed at each other by hand leave each other out instead of measuring forever', () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const a = create(host, comp, [title], { padding: 10 });
+  const b = create(host, comp, [sub], { padding: 10 });
+  a.effectsState.children.find((e) => e.name === 'Layer 1').children[0].ref = b;
+  b.effectsState.children.find((e) => e.name === 'Layer 1').children[0].ref = a;
+  // Each lists only the other: nothing to fit, no error.
+  near(rect(a, 1).w, 0);
+  near(rect(b, 1).w, 0);
+});

@@ -3,8 +3,10 @@
 Select some layers, click **Create Box**, and AutoBox puts a rounded box behind
 them. Each layer gets an **In Box** switch: keyframe it to say when the layer
 counts, and the box morphs to fit the layers that are in, on their own keyframe
-curves. Nothing else changes it: hide a layer, fade it, parent it to a null, and
-the box stays put. That means the box can be their track matte.
+curves. Only the switches change it: **Auto Keys** sets them from your
+animation (fades included) when you make the box or click it, and after that
+hiding, fading or parenting a layer leaves the box alone. That means the box can
+be their track matte.
 
 - **You decide what's in.** The box's layers are listed in its Effect Controls,
   and each one's In Box switch (a checkbox you can keyframe) says when it counts.
@@ -49,7 +51,8 @@ the same code and make the same boxes.
 3. Click **Create Box**.
 
 AutoBox adds a shape layer named `AutoBox 1` directly below the lowest selected
-layer. Your layers stay exactly as they were, parenting included.
+layer. Your layers keep their position, parenting and keyframes; each gets an
+**In Box** effect (see below).
 
 ### What's in a box
 
@@ -71,18 +74,24 @@ That's all: hiding it (the eyeball), lowering its opacity, parenting it or
 moving it never takes it out of the box.
 
 Keyframe the switch like any checkbox, or use the panel: select layers and click
-**On** or **Off** to key their switches at the current time, or click a layer's
-switch in the panel's **Layers** list. The first key also holds what the switch
-was until then, so keying a layer off at 3s leaves it on before 3s.
+**Key On** or **Key Off** to key their switches at the playhead. The first key
+also holds what the switch was until then, so keying a layer off at 3s leaves it
+on before 3s. In the panel's **Layers** list, clicking a switch works like the
+checkbox itself: with no keyframes it changes the switch for the whole layer
+(the box refits at once), with keyframes it adds a key at the playhead.
 
 **Auto Keys** keys the switches for you from the animation. A layer that slides,
 fades, scales or types on is switched on as it comes in; one that slides, fades
 or scales away, is erased, or reaches its out point is switched off. A layer
 that's in for its whole time gets no keys. Create Box and Add to Box run it for
-layers whose switch has no keys yet; click **Auto Keys** after you change the
-animation (it asks before replacing keys). It tells entrances from exits partly
-by where the layers were when you made the box, so **make the box while your
-layers are in place** (for a swap, either line in place will do).
+layers whose switch has no keys yet; **click Auto Keys again whenever you change
+the animation** (it asks before replacing keys). If you make the box first and
+animate afterwards, the Layers list marks the layers that animate without keys
+(!) until you do: until then the box follows every move. Auto Keys tells
+entrances from exits partly by where the layers were when you made the box, so
+make the box with the layers in place if you can. A box made at 0:00, before the
+layers come in, is read right for layers that come in within a second; for a
+layer that waits longer before it comes in, check its keys.
 
 ### How the box animates
 
@@ -97,7 +106,7 @@ The box doesn't follow its layers frame by frame:
 - **When a switch turns on**, the box morphs to fit: on the curve of a move that's
   under way or starts within **Morph Time**, measured where that move ends;
   otherwise over Morph Time with **Morph Ease**, ready by the time the switch
-  flips.
+  turns on.
 - **When a switch turns off**, the box keeps that layer's space until another
   layer switches on, then morphs to fit the layers that are in. So a matte doesn't
   cut a layer on its way out. If a layer goes while another is still coming in,
@@ -114,7 +123,8 @@ The box doesn't follow its layers frame by frame:
 
 **Freeze** (on the box's Effect Controls) holds the box while it's on, then eases
 back over Morph Time. On with no keyframes, it locks the box at its shape on its
-last frame. **Follow Every Frame** makes the box wrap the layers that are in, where
+last frame (or, if the box has collapsed by then, its last shape with layers in
+it). **Follow Every Frame** makes the box wrap the layers that are in, where
 they are, on every frame, instead of where they come to rest.
 
 ### Using the box as a track matte
@@ -124,8 +134,7 @@ uses it as its Alpha track matte, so they only show inside the box, and the box
 stays visible as their background (made longer if it has to be, to last as long
 as they do). Click again to take the mattes off, from layers that have since
 left the box too. With several boxes selected, one click turns them all on, or
-all off. Remove, Add to Box and Create Box take a box off as the matte of a
-layer they move out of it. This needs After Effects 2023 or newer, where any
+all off. Remove takes a box off as the matte of the layers it takes out of it. This needs After Effects 2023 or newer, where any
 layer can be a track matte.
 
 The matte is the box as it renders: if the box is see-through (Opacity or Fill
@@ -162,11 +171,11 @@ stops as you like).
 | Padding | Space between the layers and the edge of the box. |
 | Extra Top / Right / Bottom / Left | Added to Padding on that side. |
 | Min Width / Min Height | The smallest the box may get. 0 means it fits the layers. |
-| Box Anchor | The point of the box that stays put when Min Width/Height make it bigger, and where it grows from with Grow From: Box Anchor. |
+| Box Anchor | Where the box grows from (Grow From: Box Anchor) and shrinks to (Collapse), and the side Min Width/Height grow away from. |
 | Follow Every Frame | Off: the box fits layers where they come to rest. On: it wraps the layers that are in on every frame. Read at the box's first frame. |
 | Grow From | Motion, Box Anchor or Snap: how the box first appears. |
 | When Empty | Hold or Collapse: what the box does when its last layer goes. |
-| Morph Time | How long the box takes to change when a switch flips with no move to follow (seconds). Also used after Freeze. |
+| Morph Time | How long the box takes to change when a switch turns on with no move to follow (seconds). Also used after Freeze. |
 | Morph Ease | Linear, Ease In, Ease Out or Ease In Out, for those morphs. |
 | Freeze | While on, the box holds its shape. |
 | Layer 1, Layer 2… | The box's layers. |
@@ -187,16 +196,22 @@ the selected box or boxes, leaving anything you've keyframed alone.
 
 The **Layers** section lists the layers of the selected box (or of the box a
 selected layer is in), each with its In Box switch at the current time (a ◆
-means the switch has keyframes). Click a switch to flip it at the current time,
-or a name to select that layer. **On**, **Off** and **Auto Keys** work on the
-selected layers (Auto Keys on a selected box works on all its layers).
+means the switch has keyframes, a dimmed name that the playhead is outside the
+layer's in and out points, a ! that it animates without In Box keys). Click a
+switch to flip it, or a name to select that layer. **Key On**, **Key Off** and
+**Auto Keys** work on the selected layers (Auto Keys on a selected box works on
+all its layers). A selected layer that has an In Box switch but is on no list (a
+duplicate, or the second half of a split layer) is named there: select it with
+the box and click Add to Box.
 
 Other buttons:
 
 - **Add to Box**: select a box and some other layers to add those layers to it.
-- **Remove**: takes the selected layers off their box's list. They stay where
-  they are, parented as they were.
-- **Select Members**: selects every layer in the selected box.
+- **Remove**: takes the selected layers off every box that lists them (or, with
+  a box selected too, off that box only). They stay where they are, parented as
+  they were. Deleting a layer leaves its Layer control at None; the next change
+  to the box removes it.
+- **Select Layers**: selects every layer in the selected box.
 - **Matte**: see above.
 - **Release**: bakes the box's size into plain keyframes and removes AutoBox's
   expressions, controls, list and In Box switches. The look stays.
