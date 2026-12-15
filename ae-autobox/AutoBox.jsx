@@ -1675,8 +1675,25 @@
         return out;
     }
 
+    // Drop the box's Layer controls that point at nothing (a deleted layer
+    // leaves its control at None), at the box itself, or twice at a layer.
+    function pruneList(box) {
+        var comp = box.containingComp;
+        for (var guard = 0; guard < 1000; guard++) {
+            var controls = listControls(box), bad = null, seen = {};
+            for (var i = 0; i < controls.length && !bad; i++) {
+                var n = controls[i].property(1).value;
+                if (n < 1 || n > comp.numLayers || n == box.index || seen["_" + n]) bad = controls[i];
+                seen["_" + n] = true;
+            }
+            if (!bad) return;
+            bad.remove();
+        }
+    }
+
     // Put layers on the box's list ("Layer 1", "Layer 2"...).
     function addToList(box, layers) {
+        pruneList(box);
         var fx = box.property("ADBE Effect Parade"), have = listOf(box), n = 1;
         for (var i = 0; i < layers.length; i++) {
             if (containsLayer(have, layers[i])) continue;
@@ -1694,9 +1711,10 @@
             for (var i = 0; i < controls.length && !hit; i++) {
                 if (controls[i].property(1).value == layer.index) hit = controls[i];
             }
-            if (!hit) return;
+            if (!hit) break;
             hit.remove();
         }
+        pruneList(box);
     }
 
     // The boxes (this version's) whose list has `layer`.
@@ -2834,6 +2852,14 @@
                 locked.push(layer.name);
                 continue;
             }
+            // A locked box keeps its list.
+            var free = [];
+            for (j = 0; j < boxes.length; j++) {
+                if (boxes[j].locked) locked.push(boxes[j].name);
+                else free.push(boxes[j]);
+            }
+            if (boxes.length && !free.length) continue;
+            boxes = free;
             if (boxes.length) {
                 picked.push(layer);
                 from.push(boxes);
@@ -2843,7 +2869,7 @@
             }
         }
         if (!picked.length && !legacy.length) {
-            alert(locked.length ? "Skipped (locked): " + locked.join(", ") : "Select the layers you want to take out of their box.", SCRIPT_NAME);
+            alert(locked.length ? "Skipped (locked): " + uniqueNames(locked).join(", ") + "\n\nUnlock it to change it." : "Select the layers you want to take out of their box.", SCRIPT_NAME);
             return;
         }
 
@@ -2859,7 +2885,7 @@
                 dropSwitch(comp, picked[i]);
             }
             removeLegacy(comp, legacy, owners);
-            if (locked.length) alert("Skipped (locked): " + locked.join(", "), SCRIPT_NAME);
+            if (locked.length) alert("Skipped (locked): " + uniqueNames(locked).join(", ") + "\n\nUnlock it to change it.", SCRIPT_NAME);
         } finally {
             app.endUndoGroup();
         }
@@ -2905,9 +2931,10 @@
     }
 
     // Take `box` off as layer's track matte.
+    // (removeTrackMatte: setTrackMatte with NO_TRACK_MATTE does nothing.)
     function unmatte(layer, box) {
-        if (layer.locked || typeof layer.setTrackMatte !== "function" || !sameLayer(layer.trackMatteLayer, box)) return;
-        layer.setTrackMatte(null, TrackMatteType.NO_TRACK_MATTE);
+        if (layer.locked || typeof layer.removeTrackMatte !== "function" || !sameLayer(layer.trackMatteLayer, box)) return;
+        layer.removeTrackMatte();
     }
 
     // Leave out locked boxes, saying so.
@@ -2941,6 +2968,7 @@
                     continue;
                 }
                 setControls(boxes[i], s, comp.time, true);
+                pruneList(boxes[i]);
                 rigBox(boxes[i]);
                 var members = listOf(boxes[i]);
                 for (j = 0; j < members.length; j++) ensureSwitch(members[j]);
@@ -3108,14 +3136,28 @@
         } finally {
             app.endUndoGroup();
         }
+        return on ? "ok" : outNote(picked, comp.time);
+    }
+
+    // What switching layers off at t does to the box, for the status line.
+    function outNote(layers, t) {
+        var names = [], keyed = false;
+        for (var i = 0; i < layers.length; i++) {
+            var sw = switchOf(layers[i]);
+            names.push(layers[i].name);
+            if (sw && sw.numKeys && t > Math.min(layers[i].inPoint, layers[i].outPoint) + layers[i].containingComp.frameDuration / 2) keyed = true;
+        }
+        if (!keyed) return "ok";
+        return "ok:" + uniqueNames(names).join(", ") + (names.length > 1 ? " are" : " is") + " out from here on. The box keeps " +
+            (names.length > 1 ? "their" : "its") + " space until another layer comes in (When Empty: Collapse shrinks it when none are left).";
     }
 
     function switchOn() {
-        switchSelected(true);
+        return switchSelected(true);
     }
 
     function switchOff() {
-        switchSelected(false);
+        return switchSelected(false);
     }
 
     // Auto Keys: key the switches from the animation, for the selected layers
@@ -3203,19 +3245,61 @@
                 }
             }
         }
+        var lost = orphans(comp, sel), extra = lost.length ? ',"orphans":[' + lost.join(",") + ']' : "";
         if (!box) {
             for (i = 0; i < sel.length; i++) {
                 if (isOutdated(sel[i]) || (ownerBox(sel[i]) && isOutdated(ownerBox(sel[i])))) return '{"box":null,"outdated":true}';
             }
-            return '{"box":null}';
+            return '{"box":null' + extra + '}';
         }
-        var list = listOf(box), rows = [];
+        var list = listOf(box), rows = [], t = comp.time;
         for (i = 0; i < list.length; i++) {
-            var L = list[i], sw = switchOf(L);
-            rows.push('{"index":' + L.index + ',"name":' + quote(L.name) + ',"on":' + switchedOn(L, comp.time) +
-                ',"keyed":' + !!(sw && sw.numKeys) + ',"selected":' + !!L.selected + ',"locked":' + !!L.locked + '}');
+            var L = list[i], sw = switchOf(L), keyed = !!(sw && sw.numKeys);
+            var here = t >= Math.min(L.inPoint, L.outPoint) && t < Math.max(L.inPoint, L.outPoint);
+            rows.push('{"index":' + L.index + ',"name":' + quote(L.name) + ',"on":' + switchedOn(L, t) +
+                ',"keyed":' + keyed + ',"here":' + here + ',"stale":' + (!keyed && animated(L)) +
+                ',"selected":' + !!L.selected + ',"locked":' + !!L.locked + '}');
         }
-        return '{"box":{"index":' + box.index + ',"name":' + quote(box.name) + ',"layers":[' + rows.join(",") + ']}}';
+        return '{"box":{"index":' + box.index + ',"name":' + quote(box.name) + ',"layers":[' + rows.join(",") + ']}' + extra + '}';
+    }
+
+    // Selected layers that carry an In Box switch but are on no box's list
+    // (a duplicate, or the second half of a split layer), as quoted names.
+    function orphans(comp, sel) {
+        var out = [], listed = null, i, j;
+        for (i = 0; i < sel.length; i++) {
+            if (isBox(sel[i]) || !switchOf(sel[i])) continue;
+            if (!listed) {
+                listed = {};
+                for (j = 1; j <= comp.numLayers; j++) {
+                    if (!isCurrentBox(comp.layer(j))) continue;
+                    var list = listOf(comp.layer(j));
+                    for (var k = 0; k < list.length; k++) listed[list[k].index] = true;
+                }
+            }
+            if (!listed[sel[i].index]) out.push(quote(sel[i].name));
+        }
+        return out;
+    }
+
+    // Whether the layer moves, scales, turns, fades or changes its text with
+    // keyframes or expressions (or its parents do): what Auto Keys reads.
+    function animated(layer) {
+        var names = ["ADBE Position", "ADBE Position_0", "ADBE Position_1", "ADBE Scale", "ADBE Rotate Z", "ADBE Opacity", "ADBE Anchor Point"];
+        for (var p = layer, depth = 0; p && depth < 20; p = p.parent, depth++) {
+            var tr = p.property("ADBE Transform Group");
+            for (var i = 0; i < names.length; i++) {
+                var prop = null;
+                try { prop = tr.property(names[i]); } catch (err) { prop = null; }
+                if (prop && (prop.numKeys > 0 || (prop.expressionEnabled && prop.expression))) return true;
+            }
+            if (depth) continue;
+            try {
+                var text = p.property("ADBE Text Properties");
+                if (text && (text.property("ADBE Text Document").numKeys > 0 || text.property("ADBE Text Animators").numProperties > 0)) return true;
+            } catch (err2) {}
+        }
+        return false;
     }
 
     // The layer a row of the panel's list stands for: number `index`, as long
@@ -3229,17 +3313,24 @@
         return layer;
     }
 
-    // Flip a layer's switch at the current time (a row of the panel's list).
+    // Flip a layer's switch (a row of the panel's list), like the checkbox in
+    // Effect Controls: with no keyframes, for the layer's whole life; with
+    // keyframes, a key at the current time.
     function toggleSwitch(s, input) {
         var comp = app.project ? app.project.activeItem : null, layer = rowLayer(input);
         if (!layer || !boxesOf(comp, layer).length) return "The layers changed: pick again from the refreshed list.";
         if (layer.locked) return "Unlock " + layer.name + " to change its In Box switch.";
+        var on = !switchedOn(layer, comp.time);
         app.beginUndoGroup("AutoBox: In Box");
         try {
-            setSwitchAt(layer, !switchedOn(layer, comp.time), comp.time);
+            ensureSwitch(layer);
+            var sw = switchOf(layer);
+            if (sw.numKeys) sw.setValueAtTime(comp.time, on ? 1 : 0);
+            else sw.setValue(on ? 1 : 0);
         } finally {
             app.endUndoGroup();
         }
+        return on ? "ok" : outNote([layer], comp.time);
     }
 
     // Select a layer (a name in the panel's list).

@@ -754,14 +754,14 @@ class AVLayer extends Layer {
     if (!features.setTrackMatte) return undefined;
     return (layer, type) => {
       editable(this.root);
-      // setTrackMatte(null, any type) removes the matte and keeps the type;
-      // a layer with NO_TRACK_MATTE is a documented no-op.
+      // NO_TRACK_MATTE is a documented no-op (null too); setTrackMatte(null,
+      // another type) removes the matte and keeps the type.
+      if (type === TRACK_MATTE.NO_TRACK_MATTE) return;
       if (!layer) {
         this._matte = null;
         this._matteType = type;
         return;
       }
-      if (type === TRACK_MATTE.NO_TRACK_MATTE) return;
       if (layer === this) throw new Error("A layer can't be its own track matte");
       if (layer.comp !== this.comp) throw new Error('The track matte must be in the same comp');
       this._matte = layer;

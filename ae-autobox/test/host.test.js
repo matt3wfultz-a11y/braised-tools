@@ -8,7 +8,7 @@ const acorn = require('acorn');
 const {
   assert, fs, createHost, Prop, SCRIPT_PATH, features, TRACK_MATTE, smooth,
   near, bounds, settings, scene, create, keys, slide, rect, items, item, enabled, expressions, oldApi, oldScene,
-  layerNamed, sameLayer, listNames, switchOf, keySwitch,
+  layerNamed, sameLayer, listNames, switchOf, keySwitch, autoKeys,
 } = require('./helpers');
 
 // The Effect Controls of a 3.1 box, in order (before its list).
@@ -995,7 +995,7 @@ test('In Box Off and On key the switch at the current time; the first key holds 
   create(host, comp, [title, sub]);
   comp.time = 2;
   comp.select(title);
-  assert.equal(host.api.hostRun('off', {}), 'ok');
+  assert.match(host.api.hostRun('off', {}), /^ok/);
   assert.deepEqual(host.alerts, []);
   assert.deepEqual(switchKeys(title), [[0, 1], [2, 0]]);
   near(switchOf(title).valueAtTime(1, false), 1, 'on until then');
@@ -1035,18 +1035,29 @@ test('at or before the in point, a switch with no keys is just set', () => {
   near(switchOf(title).value, 0);
 });
 
-test('toggle flips one layer\'s switch at the current time; pick selects only that layer', () => {
+test('toggle flips one layer\'s switch like its checkbox (no keys: for good; keys: a key now); pick selects only that layer', () => {
   const host = createHost();
   const { comp, title, sub } = scene(host);
   const box = create(host, comp, [title, sub]);
   const loose = comp.layers.addSolid('Loose');
   comp.select(box);
   comp.time = 2;
+  // No keys: the switch changes for the layer's whole life, and the box
+  // refits at once.
   assert.equal(host.api.hostRun('toggle', { index: title.index }), 'ok');
-  assert.deepEqual(switchKeys(title), [[0, 1], [2, 0]]);
-  comp.time = 4;
+  assert.equal(switchOf(title).numKeys, 0);
+  assert.equal(switchOf(title).s.value, 0);
+  near(box.boxRect(0.5).h, 36 + 2 * 32, 'Subtitle only, from the start');
   host.api.hostRun('toggle', { index: title.index });
-  assert.deepEqual(switchKeys(title), [[0, 1], [2, 0], [4, 1]]);
+  assert.equal(switchOf(title).s.value, 1);
+  // Keyed: a key at the current time, and the status says the box holds.
+  keySwitch(title, [[0, 1], [3, 0]]);
+  comp.time = 4;
+  assert.equal(host.api.hostRun('toggle', { index: title.index }), 'ok');
+  assert.deepEqual(switchKeys(title), [[0, 1], [3, 0], [4, 1]]);
+  comp.time = 5;
+  assert.match(host.api.hostRun('toggle', { index: title.index }), /^ok:Title is out from here on\. The box keeps its space/);
+  assert.deepEqual(switchKeys(title), [[0, 1], [3, 0], [4, 1], [5, 0]]);
   assert.ok(box.selected, 'the selection stays');
   assert.equal(switchOf(sub).numKeys, 0);
   // Not in a box, or no such layer: nothing happens, and the panel is told
@@ -1086,16 +1097,18 @@ test('state: the box the selection points at, its layers with their switch at th
   comp.select(box);
   comp.time = 1;
   assert.deepEqual(state(host), { box: { index: box.index, name: 'AutoBox 1', layers: [
-    { index: title.index, name: 'Title', on: true, keyed: false, selected: false, locked: false },
-    { index: sub.index, name: 'Subtitle', on: true, keyed: true, selected: false, locked: false },
+    { index: title.index, name: 'Title', on: true, keyed: false, here: true, stale: false, selected: false, locked: false },
+    { index: sub.index, name: 'Subtitle', on: true, keyed: true, here: true, stale: false, selected: false, locked: false },
   ] } });
   comp.time = 3;
   title.locked = true;
+  sub.outPoint = 2.5;
   comp.select(box, sub);
   assert.deepEqual(state(host).box.layers, [
-    { index: title.index, name: 'Title', on: true, keyed: false, selected: false, locked: true },
-    { index: sub.index, name: 'Subtitle', on: false, keyed: true, selected: true, locked: false },
+    { index: title.index, name: 'Title', on: true, keyed: false, here: true, stale: false, selected: false, locked: true },
+    { index: sub.index, name: 'Subtitle', on: false, keyed: true, here: false, stale: false, selected: true, locked: false },
   ]);
+  sub.outPoint = 10;
   // A selected box comes first; else the first box listing a selected layer.
   comp.select(other, sub);
   assert.equal(state(host).box.name, 'AutoBox 2');
@@ -1721,4 +1734,72 @@ test('Auto Keys with a selected box that is on another box\'s list keys the sele
   comp.select(inner);
   assert.equal(host.api.hostRun('autokeys', {}), 'ok:In Box keyed from the animation of Title.');
   near(switchOf(title).valueAtTime(0.5, false), 0);
+});
+
+test('state: a layer that animates but has no In Box keys is stale; a selected duplicate with a switch but on no list is an orphan', () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const box = create(host, comp, [title, sub]);
+  slide(title, [[0.5, 0, 100], [1, 0, 0]]);
+  comp.select(box);
+  let rows = state(host).box.layers;
+  assert.deepEqual(rows.map((r) => [r.name, r.stale]), [['Title', true], ['Subtitle', false]]);
+  autoKeys(host, comp, box);
+  rows = state(host).box.layers;
+  assert.deepEqual(rows.map((r) => [r.name, r.stale]), [['Title', false], ['Subtitle', false]]);
+  // A parent that moves counts too.
+  const ctrl = comp.layers.addNull({ name: 'Ctrl' });
+  keys(ctrl.tprop('ADBE Position'), [[0, [0, 0, 0]], [1, [50, 0, 0]]]);
+  sub.parent = ctrl;
+  assert.equal(state(host).box.layers[1].stale, true);
+  // A duplicate carries the switch but isn't on the list.
+  const copy = sub.duplicate();
+  copy.name = 'Subtitle 2';
+  comp.select(copy);
+  assert.deepEqual(state(host), { box: null, orphans: ['Subtitle 2'] });
+  comp.select(box, copy);
+  assert.deepEqual(state(host).orphans, ['Subtitle 2']);
+  comp.select(box);
+  assert.equal(state(host).orphans, undefined);
+});
+
+test('Off at the playhead says the box keeps the layer\'s space; Remove skips a locked box', () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const box = create(host, comp, [title, sub]);
+  comp.time = 3;
+  comp.select(sub);
+  assert.match(host.api.hostRun('off', {}), /^ok:Subtitle is out from here on\. The box keeps its space until another layer comes in/);
+  assert.equal(host.api.hostRun('on', {}), 'ok');
+  // At its in point, Off just sets the switch: nothing held, no note.
+  comp.time = 0;
+  comp.select(title);
+  assert.equal(host.api.hostRun('off', {}), 'ok');
+  box.locked = true;
+  comp.select(sub);
+  assert.equal(host.api.hostRun('remove', {}), 'ok');
+  assert.deepEqual(host.alerts, ['Skipped (locked): AutoBox 1\n\nUnlock it to change it.']);
+  box.locked = false;
+  assert.deepEqual(listNames(box), ['Title', 'Subtitle']);
+});
+
+test('a deleted layer leaves its Layer control at None; the next change to the box drops it', () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  const extra = comp.layers.addText('Extra', { position: [200, 450], rect: { left: 0, top: -30, width: 200, height: 36 } });
+  const box = create(host, comp, [title, sub, extra]);
+  extra.remove();
+  assert.deepEqual(listNames(box), [null, 'Title', 'Subtitle'], 'None until the box is touched');
+  near(box.boxRect(1).h, 136 + 2 * 32 - 60 + 60, 'the box still fits the others');
+  comp.select(box);
+  host.api.hostRun('apply', settings(host));
+  assert.deepEqual(listNames(box), ['Title', 'Subtitle']);
+  const c = comp.layers.addText('C', { position: [200, 450], rect: { left: 0, top: -30, width: 200, height: 36 } });
+  const d = comp.layers.addText('D', { position: [200, 500], rect: { left: 0, top: -30, width: 200, height: 36 } });
+  comp.select(box, c, d);
+  host.api.hostRun('add', settings(host));
+  c.remove();
+  comp.select(box, d);
+  host.api.hostRun('remove', {});
+  assert.deepEqual(listNames(box), ['Title', 'Subtitle']);
 });
