@@ -8,6 +8,44 @@
 <body>
   <main class="panel">
 
+    <div class="actions">
+      <button type="button" class="primary" data-action="create" title="Put a box behind the selected layers">Create Box</button>
+      <div class="pair">
+        <button type="button" data-action="add" title="Select a box and other layers to add them to it">Add to Box</button>
+        <button type="button" data-action="remove" title="Take the selected layers out of their box">Remove</button>
+      </div>
+      <div class="pair">
+        <button type="button" data-action="apply" title="Push these settings to the selected box(es)">Apply to Box</button>
+        <button type="button" data-action="select" title="Select every layer in the selected box(es)">Select Layers</button>
+      </div>
+      <div class="pair">
+        <button type="button" data-action="matte" title="Use the box as the track matte of its layers; click again to remove. After Effects 2023+">Matte</button>
+        <button type="button" data-action="release" title="Bake the box's size and remove the AutoBox rig from the selected box(es)">Release</button>
+      </div>
+    </div>
+
+    <p class="status" id="status" role="status" aria-live="polite"></p>
+
+    <!-- Layers: the list of the box the selection points at -->
+    <section class="fx layers" id="layers" data-twirl="g-layers">
+      <div class="head" role="button" tabindex="0">
+        <span class="twirl" aria-hidden="true"></span>
+        <span class="label"><span class="title">Layers</span></span>
+        <span class="box-name" id="layers-box"></span>
+      </div>
+      <div class="body">
+        <div class="pair tools">
+          <button type="button" data-action="on" title="Keyframe the selected layers' In Box switch on at the playhead">Key On</button>
+          <button type="button" data-action="off" title="Keyframe the selected layers' In Box switch off at the playhead (the box keeps their space until another layer comes in)">Key Off</button>
+          <button type="button" data-action="autokeys" title="Key the In Box switches of the selected layers (or of a selected box's layers) from their animation. Click again after you change the animation">Auto Keys</button>
+        </div>
+        <ul class="layer-list" id="layer-list" aria-label="The box's layers and their In Box switches"></ul>
+        <p class="note" id="layers-note">Select a box, or one of its layers.</p>
+      </div>
+    </section>
+
+    <h2 class="group-title" title="These settings make new boxes; Apply to Box pushes them onto selected boxes">Settings for new boxes</h2>
+
     <!-- Box -->
     <section class="fx" data-twirl="g-box">
       <div class="head" role="button" tabindex="0">
@@ -60,7 +98,7 @@
           <span class="twirl-space"></span>
           <span class="name">Box Anchor</span>
           <div class="value">
-            <div class="anchor" data-key="anchor" role="radiogroup" aria-label="Box anchor" title="The point of the box that stays put while it grows or shrinks">
+            <div class="anchor" data-key="anchor" role="radiogroup" aria-label="Box anchor" title="Where the box grows from (Grow From: Box Anchor) and shrinks to (Collapse), and the side Min Width/Height grow away from">
               <button type="button" role="radio" data-value="1" aria-label="Top Left"></button>
               <button type="button" role="radio" data-value="2" aria-label="Top"></button>
               <button type="button" role="radio" data-value="3" aria-label="Top Right"></button>
@@ -88,7 +126,7 @@
         <div class="prop">
           <span class="twirl-space"></span>
           <label class="name" for="follow-all" title="Follow Every Frame">Follow Every Frame</label>
-          <div class="value"><label class="check" title="Track the layers every frame instead of where they come to rest"><input id="follow-all" type="checkbox" data-key="followAll"><span class="box"></span><span class="hint">Track the layers every frame instead of where they come to rest</span></label></div>
+          <div class="value"><label class="check" title="Track the layers every frame instead of fitting them where they come to rest. Read at the box's first frame (not keyframeable)"><input id="follow-all" type="checkbox" data-key="followAll"><span class="box"></span></label></div>
         </div>
 
         <div class="prop">
@@ -117,7 +155,7 @@
         <div class="prop" data-twirl="s-morphTime" data-open="false">
           <button type="button" class="twirl" aria-label="Show Morph Time slider"></button>
           <span class="name">Morph Time</span>
-          <div class="value"><span class="hot" data-max="60" data-min="0" data-key="morphTime" data-step="0.01" data-decimals="2" tabindex="0" role="spinbutton" aria-label="Morph Time" title="How long the box takes to fit a layer that comes in without keyframes. Drag, or click to type"></span><span class="unit">s</span></div>
+          <div class="value"><span class="hot" data-max="60" data-min="0" data-key="morphTime" data-step="0.01" data-decimals="2" tabindex="0" role="spinbutton" aria-label="Morph Time" title="How long the box takes to change when an In Box switch turns on with no move to follow; also how long it eases back after Freeze. Drag, or click to type"></span><span class="unit">s</span></div>
           <div class="body">
             <div class="slider" data-key="morphTime" data-smin="0" data-smax="2"><span class="lo">0s</span><span class="hi">2s</span><div class="track"><div class="fill"></div><div class="thumb"></div></div></div>
           </div>
@@ -249,48 +287,12 @@
       </div>
     </section>
 
-    <div class="actions">
-      <button type="button" class="primary" data-action="create" title="Put a box behind the selected layers">Create Box</button>
-      <div class="pair">
-        <button type="button" data-action="add" title="Select a box and other layers to add them to it">Add to Box</button>
-        <button type="button" data-action="remove" title="Take the selected layers out of their box">Remove</button>
-      </div>
-      <div class="pair">
-        <button type="button" data-action="apply" title="Push these settings to the selected box(es)">Apply to Box</button>
-        <button type="button" data-action="select" title="Select every layer in the selected box(es)">Select Members</button>
-      </div>
-      <div class="pair">
-        <button type="button" data-action="matte" title="Use the box as the track matte of its layers; click again to remove. After Effects 2023+">Matte</button>
-        <button type="button" data-action="release" title="Bake the box's size and remove the AutoBox rig from the selected box(es)">Release</button>
-      </div>
-    </div>
-
-    <p class="status" id="status" role="status" aria-live="polite"></p>
-
-    <!-- Layers: the list of the box the selection points at -->
-    <section class="fx layers" id="layers" data-twirl="g-layers">
-      <div class="head" role="button" tabindex="0">
-        <span class="twirl" aria-hidden="true"></span>
-        <span class="label"><span class="title">Layers</span></span>
-        <span class="box-name" id="layers-box"></span>
-      </div>
-      <div class="body">
-        <div class="pair tools">
-          <button type="button" data-action="on" title="Key the selected layers' In Box switch on at the current time">On</button>
-          <button type="button" data-action="off" title="Key the selected layers' In Box switch off at the current time">Off</button>
-          <button type="button" data-action="autokeys" title="Key the In Box switches of the selected layers (or of a selected box's layers) from their animation">Auto Keys</button>
-        </div>
-        <ul class="layer-list" id="layer-list" aria-label="The box's layers and their In Box switches"></ul>
-        <p class="note" id="layers-note">Select a box, or one of its layers.</p>
-      </div>
-    </section>
-
     <details class="help">
       <summary>How it works</summary>
       <p><strong>Create Box</strong> puts a shape layer behind the selected layers and lists them in the box's Effect Controls (Layer 1, Layer 2&hellip;). The layers get no expressions and keep their parenting: that's yours. If they all share a parent, the box gets it too, so it turns and scales with them. Renaming, reordering or editing text is safe. <strong>Add to Box</strong> and <strong>Remove</strong> change the list.</p>
-      <p>Each layer gets an <strong>In Box</strong> switch, a checkbox in its own Effect Controls, and that switch alone decides whether the box fits the layer (between its in and out points). Hiding a layer, its opacity or its parenting change nothing. Keyframe the switch, or use <strong>On</strong> and <strong>Off</strong> (in Layers, above) to key the selected layers' switches at the current time. <strong>Auto Keys</strong> keys the switches from the layers' animation (slides, fades, scale-ins, typewriters, out points); Create Box and Add to Box do it too.</p>
-      <p>The <strong>Layers</strong> list shows the selected box's layers, or the box of a selected layer. Click a switch to flip it at the current time, or a name to select that layer. A diamond means the switch has keyframes.</p>
-      <p>The box fits each layer where it comes to rest, so you can animate it inside the box, even inside a matte. When a switch flips, the box morphs: on the curve of a move that starts there, else over <strong>Morph Time</strong> with <strong>Morph Ease</strong>, growing from where the layer comes from (<strong>Grow From</strong>). A layer switched off keeps its space until another one switches on; <strong>When Empty</strong>: Collapse shrinks the box away when none are left. <strong>Follow Every Frame</strong> tracks the layers every frame instead.</p>
+      <p>Each layer gets an <strong>In Box</strong> switch, a checkbox in its own Effect Controls, and that switch alone decides whether the box fits the layer (between its in and out points). Hiding a layer, changing its opacity or parenting it changes nothing. Keyframe the switch, or use <strong>Key On</strong> and <strong>Key Off</strong> (in Layers) to key the selected layers' switches at the playhead. <strong>Auto Keys</strong> keys the switches from the layers' animation (slides, fades, scale-ins, typewriters, out points). Create Box and Add to Box do it for switches without keys; <strong>click Auto Keys again whenever you change the animation</strong>. It takes where the layers are when you make the box as their place in it, so make the box with the playhead where your layers are in place if you can.</p>
+      <p>The <strong>Layers</strong> list shows the selected box's layers, or the box of a selected layer. Click a switch to flip it (with no keyframes, for the whole layer; with keyframes, a key at the playhead), or a name to select that layer. A diamond means the switch has keyframes; a dimmed row, that the playhead is outside the layer's in and out points.</p>
+      <p>The box fits each layer where it comes to rest, so you can animate it inside the box, even inside a matte. When a switch turns on, the box morphs: on the curve of a move that starts there, else over <strong>Morph Time</strong> with <strong>Morph Ease</strong>, growing from where the layer comes from (<strong>Grow From</strong>). A layer switched off keeps its space until another one switches on; <strong>When Empty</strong>: Collapse shrinks the box away when none are left. <strong>Follow Every Frame</strong> tracks the layers every frame instead.</p>
       <p><strong>Freeze</strong>, in the box's Effect Controls, holds the box. <strong>Matte</strong> uses the box as its layers' track matte (After Effects 2023+); click it again to take the mattes off.</p>
       <p>The look lives in the box's <strong>Contents</strong>: Fill, Stroke, Gradient Fill, Gradient Stroke and the rectangle's Roundness, native and yours to edit or animate. Gradients stretch with the box: their Start and End Point are percentages of it. Padding, size and animation settings are in the box's <strong>Effect Controls</strong>.</p>
       <p>Drag a blue value left or right to change it (Shift for bigger steps, Ctrl/Cmd for finer ones), or click it to type. These panel values are the defaults for new boxes; <strong>Apply to Box</strong> pushes them onto selected boxes (animated properties are left alone) and converts boxes made with an older AutoBox.</p>

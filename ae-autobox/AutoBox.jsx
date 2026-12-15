@@ -461,7 +461,7 @@
         '    if (!sw || sw.valueAtTime(a) > 0) runs.push([a, b]);',
         '    return runs;',
         '  }',
-        '  var on = sw.valueAtTime(a) > 0, start = a;',
+        '  var on = sw.valueAtTime(a + AB_HALF) > 0, start = a;',
         '  for (i = 1; i <= sw.numKeys; i++) {',
         '    var k = sw.key(i), v = k.value > 0;',
         '    if (k.time <= a + AB_HALF) continue;',
@@ -484,7 +484,7 @@
         '    var v = mv[i];',
         '    if (v.s <= a + mt && v.e > a + AB_HALF && v.e <= b + AB_HALF && v.d) return ab_ev(m, 0, Math.max(a, v.s), v, v.e);',
         '  }',
-        '  for (i = 0; i < mv.length; i++) if (Math.abs(mv[i].s - a) <= AB_HALF && mv[i].e - mv[i].s < AB_HALF) T = Math.max(T, mv[i].e);',
+        '  for (i = 0; i < mv.length; i++) if (mv[i].s >= a - AB_HALF && mv[i].s <= a + mt + AB_HALF && mv[i].s < b - AB_HALF && mv[i].e - mv[i].s < AB_HALF) T = Math.max(T, mv[i].e);',
         '  return ab_ev(m, 0, a, null, T);',
         '}',
         // The member's in/out intervals [{ a, enter, b, leave }] and the moves the box
@@ -507,7 +507,7 @@
         // the way.)
         // (A move that runs on after it switches off is it leaving: not followed.)
         '      if (v === ev.mv || v.s >= b - AB_HALF || v.e > b + AB_HALF || !ab_moved(m, v)) continue;',
-        '      if (v.s <= a + AB_HALF && v.e <= Math.max(a, ev.mv ? ev.e : a) + AB_HALF) continue;',
+        '      if (v.s <= Math.max(a, ev.T) + AB_HALF && v.e <= Math.max(a, ev.mv ? ev.e : a, ev.T) + AB_HALF) continue;',
         '      if (v.d || v.e - v.s < AB_HALF || v.txt) tl.repos.push(ab_ev(m, 1, Math.max(a, v.s), v, v.e));',
         '    }',
         '  }',
@@ -690,7 +690,7 @@
         '      var run = null;',
         '      for (j = E.length - 1; j >= 0; j--) {',
         '        var x = E[j];',
-        '        if (x.kind == 0 && !x.snap && x.s <= it.s && it.s < ab_end(x) - AB_HALF && (!run || ab_end(x) > ab_end(run))) run = x;',
+        '        if (x.kind == 0 && x.m !== it.m && !x.snap && x.s <= it.s && it.s < ab_end(x) - AB_HALF && (!run || ab_end(x) > ab_end(run))) run = x;',
         '      }',
         '      if (run && ins.length) {',
         '        held = [];',
@@ -776,10 +776,18 @@
         'function ab_end(ev) { return ev.snap ? ev.s : (ev.inst ? ev.s + Math.max(0, ev.mt) : ev.e); }',
         // One morph's change of the box at t, from rect `from` to rect R.
         'function ab_step(box, ev, from, R, t, gate, sign) {',
-        '  box.l += sign * (R.l - from.l) * ab_prog(ev, t, R.l < from.l, gate);',
-        '  box.t += sign * (R.t - from.t) * ab_prog(ev, t, R.t < from.t, gate);',
-        '  box.r += sign * (R.r - from.r) * ab_prog(ev, t, R.r > from.r, gate);',
-        '  box.b += sign * (R.b - from.b) * ab_prog(ev, t, R.b > from.b, gate);',
+        // Without a curve, a change never takes an edge past where it's going
+        // (a refit still running and a layer getting ready can't add up).
+        '  var cap = ev.inst && !ev.snap && sign > 0;',
+        '  var one = function (v, a, b, grows) {',
+        '    var n = v + sign * (b - a) * ab_prog(ev, t, grows, gate);',
+        '    if (!cap) return n;',
+        '    return b > a ? Math.min(n, Math.max(v, b)) : Math.max(n, Math.min(v, b));',
+        '  };',
+        '  box.l = one(box.l, from.l, R.l, R.l < from.l);',
+        '  box.t = one(box.t, from.t, R.t, R.t < from.t);',
+        '  box.r = one(box.r, from.r, R.r, R.r > from.r);',
+        '  box.b = one(box.b, from.b, R.b, R.b > from.b);',
         '}',
         // The box at time t: where it grows from, plus each morph's change on its own
         // curve (so morphs that overlap blend instead of restarting). null: nothing
@@ -840,54 +848,77 @@
         // again is kept in the box as it goes.
         'function ab_cover(E, box, t, gates) {',
         '  var cur = null, memo = {}, i, k;',
-        // The start of the growth an event belongs to: nothing of it shows before.
         '  var gateOf = function (x) {',
         '    var g = -1e9;',
         '    for (var n = 0; n < gates.length; n++) if (gates[n][0] <= x + 1e-9) g = gates[n][1];',
         '    return g;',
         '  };',
         '  var started = function (ev) { return Math.max(gateOf(ev.s), ab_start(ev)) <= t; };',
-        '  for (i = 0; i < E.length; i++) if (started(E[i])) cur = E[i];',
-        '  if (!cur || !cur.set) return;',
-        '  for (i = 0; i < cur.set.length; i++) {',
-        '    var m = cur.set[i][0], own = null, before = null, u = null, c;',
+        // Who's in now: the set of the latest change that has happened, plus the
+        // layers of changes still getting ready (they may add layers, never drop one).
+        '  var sets = [];',
+        '  for (i = 0; i < E.length; i++) {',
+        '    if (!started(E[i])) continue;',
+        '    if (E[i].s <= t + 1e-9) { cur = E[i]; sets = []; }',
+        '    if (E[i].set) sets.push(E[i].set);',
+        '    else if (E[i].s <= t + 1e-9) sets = [];',
+        '  }',
+        '  var list = [], seen = [];',
+        '  for (i = 0; i < sets.length; i++) for (k = 0; k < sets[i].length; k++) {',
+        '    var known = false;',
+        '    for (var q = 0; q < seen.length; q++) if (seen[q] === sets[i][k][0]) known = true;',
+        '    if (!known) { seen.push(sets[i][k][0]); list.push(sets[i][k]); }',
+        '  }',
+        '  if (!list.length) return;',
+        '  var one = function (m, own, before, nolive) {',
+        '    var u = null, c, k2;',
+        '    var gate = gateOf(own.s), done = ab_done(own);',
+        '    if (!nolive && own.kind == 1 && t < done && before && ab_done(before) <= own.s + AB_HALF && t >= ab_done(before) && ab_area(ab_geom(m, own.mv ? own.mv.s0 : t)) > 0.01) {',
+        '      var live = ab_padded(ab_geom(m, t));',
+        // A jump (no curve): also get ready for where it lands.
+        '      if (own.inst && !own.snap) {',
+        '        var ready = one(m, own, before, true);',
+        '        if (ready) live = { l: Math.min(live.l, ready.l), t: Math.min(live.t, ready.t), r: Math.max(live.r, ready.r), b: Math.max(live.b, ready.b) };',
+        '      }',
+        '      return live;',
+        '    }',
+        '    var p = Math.max(0, Math.min(1, ab_prog(own, t, true, gate)));',
+        '    if (p <= 0) return null;',
+        '    var Ts = own.Ts || [own.T];',
+        '    for (k2 = 0; k2 < Ts.length; k2++) {',
+        '      var g = ab_geom(m, Ts[k2] < 0 ? t : Ts[k2]);',
+        '      if (g.r - g.l < 0.01 && g.b - g.t < 0.01) continue;',
+        '      u = u ? { l: Math.min(u.l, g.l), t: Math.min(u.t, g.t), r: Math.max(u.r, g.r), b: Math.max(u.b, g.b) } : g;',
+        '    }',
+        '    if (!u) return null;',
+        '    c = u = ab_padded(u);',
+        '    if (t < done) {',
+        '      if (memo[done] === undefined) memo[done] = ab_morphs(E, done).box;',
+        '      var at = memo[done];',
+        '      if (!at) return null;',
+        '      c = {',
+        '        l: Math.max(u.l, box.l - Math.max(0, at.l - u.l) * p), t: Math.max(u.t, box.t - Math.max(0, at.t - u.t) * p),',
+        '        r: Math.min(u.r, box.r + Math.max(0, u.r - at.r) * p), b: Math.min(u.b, box.b + Math.max(0, u.b - at.b) * p)',
+        '      };',
+        '    }',
+        '    return c;',
+        '  };',
+        '  var add = function (c) {',
+        '    if (!c) return;',
+        '    box.l = Math.min(box.l, c.l); box.t = Math.min(box.t, c.t); box.r = Math.max(box.r, c.r); box.b = Math.max(box.b, c.b);',
+        '  };',
+        '  for (i = 0; i < list.length; i++) {',
+        '    var m = list[i][0], own = null, before = null, onNow = false;',
+        '    for (k = 0; k < m.tl.segs.length; k++) if (m.tl.segs[k].a <= t && t < m.tl.segs[k].b) onNow = true;',
         '    for (k = 0; k < m.own.length; k++) {',
         '      if (!started(m.own[k])) continue;',
+        // Getting ready to come back on while it's still on (and landed): not yet.
+        '      if (m.own[k].kind == 0 && t < m.own[k].s && onNow && own) continue;',
         '      before = own;',
         '      own = m.own[k];',
         '    }',
         '    if (!own) continue;',
-        '    var gate = gateOf(own.s), done = ab_done(own);',
-        '    if (own.kind == 1 && t < done && before && ab_done(before) <= own.s + AB_HALF) {',
-        '      c = ab_padded(ab_geom(m, t));',
-        '    } else {',
-        '      var p = Math.max(0, Math.min(1, ab_prog(own, t, true, gate)));',
-        '      if (p <= 0) continue;',
-        // Measured where this entrance or move takes it.
-        '      var Ts = own.Ts || [own.T];',
-        '      for (k = 0; k < Ts.length; k++) {',
-        '        var g = ab_geom(m, Ts[k] < 0 ? t : Ts[k]);',
-        '        if (g.r - g.l < 0.01 && g.b - g.t < 0.01) continue;',
-        '        u = u ? { l: Math.min(u.l, g.l), t: Math.min(u.t, g.t), r: Math.max(u.r, g.r), b: Math.max(u.b, g.b) } : g;',
-        '      }',
-        '      if (!u) continue;',
-        '      c = u = ab_padded(u);',
-        '      if (t < done) {',
-        // Short by this much when it gets there: make it up as it goes (by
-        // time: an overshooting curve gets to 1 before it's done).
-        '        if (memo[done] === undefined) memo[done] = ab_morphs(E, done).box;',
-        '        var at = memo[done];',
-        '        if (!at) continue;',
-        '        c = {',
-        '          l: Math.max(u.l, box.l - Math.max(0, at.l - u.l) * p), t: Math.max(u.t, box.t - Math.max(0, at.t - u.t) * p),',
-        '          r: Math.min(u.r, box.r + Math.max(0, u.r - at.r) * p), b: Math.min(u.b, box.b + Math.max(0, u.b - at.b) * p)',
-        '        };',
-        '      }',
-        '    }',
-        '    box.l = Math.min(box.l, c.l);',
-        '    box.t = Math.min(box.t, c.t);',
-        '    box.r = Math.max(box.r, c.r);',
-        '    box.b = Math.max(box.b, c.b);',
+        '    add(one(m, own, before));',
         '  }',
         '}',
         // Follow Every Frame: wrap the members that count right now, where they are.
@@ -922,6 +953,23 @@
         '  if (!a || !b) return b || a;',
         '  return { l: a.l + (b.l - a.l) * p, t: a.t + (b.t - a.t) * p, r: a.r + (b.r - a.r) * p, b: a.b + (b.b - a.b) * p };',
         '}',
+        // The box at t, or if it's empty then (collapsed, say), the last shape it
+        // had with layers in it: what Freeze with no keys holds.
+        'function ab_lastShape(live, E, t) {',
+        '  var empty = function (v) { return !v || v.r - v.l < 0.01 || v.b - v.t < 0.01; };',
+        '  var v = live(t), k, n;',
+        '  if (!empty(v)) return v;',
+        '  for (k = E ? E.length - 1 : -1; k >= 0; k--) {',
+        '    if (E[k].kind != 4 || E[k].s > t) continue;',
+        '    v = live(E[k].s);',
+        '    if (!empty(v)) return v;',
+        '  }',
+        '  for (n = 1; n <= 30; n++) {',
+        '    v = live(t - (t - AB_IN) * n / 30);',
+        '    if (!empty(v)) return v;',
+        '  }',
+        '  return live(t);',
+        '}',
         'function ab_solve() {',
         '  if (!AB_BOX) return null;',
         '  var members = ab_members(), E = null, i;',
@@ -942,7 +990,7 @@
         '    r = runs[i];',
         '    if (r[0] > AB_T) break;',
         '    var h;',
-        '    if (r[0] <= AB_IN + AB_HALF) h = live(Math.min(r[1], AB_OUT, thisComp.duration) - (r[1] < 1e8 ? 0 : AB_FD));',
+        '    if (r[0] <= AB_IN + AB_HALF) h = ab_lastShape(live, E, Math.min(r[1], AB_OUT, thisComp.duration) - (r[1] < 1e8 ? 0 : AB_FD));',
         '    else h = at(r[0]);',
         '    if (AB_T < r[1]) return h;',
         '    held = h;',
@@ -3437,11 +3485,13 @@
             "IN BOX — each layer gets an In Box switch (a checkbox in its Effect Controls). Only",
             "it, and the layer's in and out points, decide whether the layer counts: hiding it,",
             "lowering its opacity or parenting it changes nothing. Keyframe the switch (or use",
-            "On / Off here) to say when a layer comes in and goes. AUTO KEYS keys the switches",
-            "from the layers' animation for you (Create Box and Add to Box do it too).",
+            "Key On / Key Off) to say when a layer comes in and goes. AUTO KEYS keys the switches",
+            "from the layers' animation for you. Create Box and Add to Box do it for switches",
+            "without keys; click Auto Keys again whenever you change the animation. Make the box",
+            "with the playhead where your layers are in place if you can.",
             "",
             "HOW IT MOVES — the box fits each layer that's in where it comes to rest, so you can",
-            "animate inside it. When a switch flips, it morphs: on the curve of a move that starts",
+            "animate inside it. When a switch turns on, it morphs: on the curve of a move that starts",
             "there, else over Morph Time. A layer switched off keeps its space until another one",
             "switches on (When Empty: Collapse shrinks it when none are left). Freeze (Effect",
             "Controls) holds the box. MATTE makes the box its layers' track matte (AE 2023+).",
@@ -3452,7 +3502,7 @@
             "",
             "ADD TO BOX — select a box and other layers. REMOVE — select layers in a box.",
             "RELEASE — bakes the box's size to plain keyframes and removes the rig.",
-            "SELECT MEMBERS — selects every layer in the selected box."
+            "SELECT LAYERS — selects every layer in the selected box."
         ].join("\n"), SCRIPT_NAME);
     }
     // ------------------------------------------------------------------
@@ -3644,7 +3694,7 @@
         text(r, "H");
         number(r, "minHeight", "Minimum box height (px), 0 = fit contents", 4, 0);
         r = row(t, "Anchor");
-        dropdown(r, "anchor", ANCHORS, "The point of the box that stays put while it grows, and that it grows from");
+        dropdown(r, "anchor", ANCHORS, "Where the box grows from (Grow From: Box Anchor) and shrinks to (Collapse), and the side Min Width/Height grow away from");
 
         t = tab(tabs, "Animate");
         checkbox(t, "Follow every frame", "followAll",
@@ -3655,7 +3705,7 @@
             "Where the box grows from when the first layer comes in: the side it comes from (Motion), Box Anchor, or no growing (Snap)");
         r = row(t, "When empty");
         dropdown(r, "whenEmpty", WHEN_EMPTY, "When the last layer switches off: keep the box (Hold) or shrink it away (Collapse)");
-        slider(t, "Morph", "morphTime", 0, 2, "Morph Time (s): how long the box takes to change when a switch flips with no move to follow", 0, 60, 2);
+        slider(t, "Morph", "morphTime", 0, 2, "Morph Time (s): how long the box takes to change when a switch turns on with no move to follow; also how long it eases back after Freeze", 0, 60, 2);
         r = row(t, "Ease");
         dropdown(r, "morphEase", EASES, "Morph Ease: the easing of those morphs");
 
@@ -3678,14 +3728,13 @@
         button(g, "Remove", removeFromBox, "Take the selected layers out of their box");
         g = buttonRow();
         button(g, "Apply to Box", applySettings, "Push the panel's settings to the selected box(es)");
-        button(g, "Select Members", selectMembers, "Select every layer in the selected box(es)");
+        button(g, "Select Layers", selectMembers, "Select every layer in the selected box(es)");
+        g = buttonRow();
+        button(g, "Key On", switchOn, "Keyframe the selected layers' In Box switch on at the playhead");
+        button(g, "Key Off", switchOff, "Keyframe the selected layers' In Box switch off at the playhead (the box keeps their space until another layer comes in)");
+        button(g, "Auto Keys", autoKeysSelected, "Key the In Box switches of the selected layers (or a selected box's layers) from their animation. Click again after you change the animation");
         g = buttonRow();
         button(g, "Matte", matteBoxes, "Use the box as the track matte of its layers (click again to remove). After Effects 2023+");
-        button(g, "Auto Keys", autoKeysSelected, "Key the In Box switches of the selected layers (or a selected box's layers) from their animation");
-        g = buttonRow();
-        button(g, "In Box On", switchOn, "Key the selected layers' In Box switch on at the current time");
-        button(g, "In Box Off", switchOff, "Key the selected layers' In Box switch off at the current time");
-        g = buttonRow();
         button(g, "Release", releaseBoxes, "Bake the box's size and remove the AutoBox rig from the selected box(es)");
         var help = g.add("button", undefined, "?");
         help.preferredSize.width = 28;

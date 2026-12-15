@@ -33,6 +33,29 @@
     empty: 'No layers yet: select the box and some layers, then Add to Box.'
   };
 
+  function nameList(names) {
+    return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  }
+
+  // What the list should tell you, most important first.
+  function layersNote(state, box, layers) {
+    if (state.error) return 'Could not read the box: ' + state.error;
+    var orphans = state.orphans || [];
+    if (orphans.length) {
+      return nameList(orphans) + (orphans.length > 1 ? ' have' : ' has') + ' an In Box switch but ' +
+        (orphans.length > 1 ? 'aren\u2019t' : 'isn\u2019t') + ' in a box (a duplicate?). Select ' +
+        (orphans.length > 1 ? 'them' : 'it') + ' with the box and click Add to Box.';
+    }
+    if (!box) return LAYER_NOTES[state.outdated ? 'outdated' : 'none'];
+    if (!layers.length) return LAYER_NOTES.empty;
+    var stale = layers.filter(function (l) { return l.stale; }).map(function (l) { return l.name; });
+    if (stale.length) {
+      return nameList(stale) + (stale.length > 1 ? ' animate' : ' animates') + ' but ' + (stale.length > 1 ? 'their' : 'its') +
+        ' In Box switch has no keys, so the box follows every move. Click Auto Keys.';
+    }
+    return '';
+  }
+
   // Keep in sync with DEFAULTS in AutoBox.jsx (checked by the test suite).
   var DEFAULTS = {
     anchor: 1,
@@ -75,7 +98,7 @@
   var busy = false;
   // The Layers section's requests: one at a time (`again` asks for another
   // once it's back), how long the last one took, and the last answer shown.
-  var layerQuery = { pending: false, again: false, done: 0, cost: 0, shown: null, timer: null, inUse: false };
+  var layerQuery = { pending: false, again: false, done: 0, cost: 0, shown: null, timer: null, inUse: false, away: false };
 
   function copy(obj) {
     return JSON.parse(JSON.stringify(obj));
@@ -217,7 +240,9 @@
       input = copy(settings);
       Object.keys(extra).forEach(function (k) { input[k] = extra[k]; });
     }
-    return '$.global.AutoBoxHost.run(' + JSON.stringify(action) + ', ' + JSON.stringify(input) + ')';
+    // (JSON leaves U+2028/9 raw; in ExtendScript they end the line.)
+    return ('$.global.AutoBoxHost.run(' + JSON.stringify(action) + ', ' + JSON.stringify(input) + ')')
+      .replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
   }
 
   // "ok", "ok:" + a note for the status line, or what went wrong.
@@ -543,7 +568,7 @@
   // it, or it has focus): never in the background, so it can't get in the
   // way of a RAM preview. Slower if After Effects takes long to answer.
   function poll() {
-    if (!layerQuery.inUse && !document.hasFocus()) return;
+    if (!layerQuery.inUse && (layerQuery.away || !document.hasFocus())) return;
     if (layerQuery.pending || Date.now() - layerQuery.done < layerQuery.cost * 4) return;
     refreshLayers();
   }
@@ -578,8 +603,7 @@
       if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
     });
     Object.keys(rows).forEach(function (k) { list.removeChild(rows[k]); });
-    note.textContent = state.error ? 'Could not read the box: ' + state.error :
-      box ? (layers.length ? '' : LAYER_NOTES.empty) : LAYER_NOTES[state.outdated ? 'outdated' : 'none'];
+    note.textContent = layersNote(state, box, layers);
     note.className = 'note' + (state.error ? ' error' : '');
     note.hidden = !note.textContent;
   }
@@ -610,11 +634,15 @@
     row.classList.toggle('selected', !!layer.selected);
     row.classList.toggle('keyed', !!layer.keyed);
     row.classList.toggle('locked', locked);
-    $('.key', row).title = layer.keyed ? 'The In Box switch has keyframes' : '';
+    row.classList.toggle('away', layer.here === false);
+    row.classList.toggle('stale', !!layer.stale);
+    $('.key', row).title = layer.keyed ? 'The In Box switch has keyframes' :
+      layer.stale ? 'Animated, but its In Box switch has no keys: click Auto Keys' : '';
     sw.setAttribute('aria-checked', layer.on ? 'true' : 'false');
     sw.setAttribute('aria-label', layer.name + ': In Box' + (layer.keyed ? ' (keyframed)' : ''));
     sw.title = locked ? layer.name + ' is locked' :
-      'In Box at the current time: ' + (layer.on ? 'on' : 'off') + '. Click to switch it ' + (layer.on ? 'off' : 'on') + ' here';
+      'In Box at the current time: ' + (layer.on ? 'on' : 'off') + (layer.here === false ? ' (outside its in and out points)' : '') +
+      '. Click to switch it ' + (layer.on ? 'off' : 'on') + (layer.keyed ? ' with a keyframe here' : ' (no keyframes: for the whole layer)');
     sw.disabled = locked;
     pick.textContent = layer.name;
     pick.title = locked ? layer.name + ' is locked' : 'Select ' + layer.name;
@@ -652,13 +680,22 @@
         rowAction(b);
       }
     });
-    window.addEventListener('focus', function () { refreshLayers(); });
+    window.addEventListener('focus', function () {
+      layerQuery.away = false;
+      refreshLayers();
+    });
     // Coming back to the panel after selecting something in After Effects.
     document.documentElement.addEventListener('mouseenter', function () {
       layerQuery.inUse = true;
+      layerQuery.away = false;
       refreshLayers();
     });
-    document.documentElement.addEventListener('mouseleave', function () { layerQuery.inUse = false; });
+    // Left for After Effects (a RAM preview, say): the panel may keep focus,
+    // so stop until the pointer or focus comes back.
+    document.documentElement.addEventListener('mouseleave', function () {
+      layerQuery.inUse = false;
+      layerQuery.away = true;
+    });
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden) refreshLayers();
     });

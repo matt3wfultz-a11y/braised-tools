@@ -896,8 +896,8 @@ test('the ScriptUI panel builds, remembers settings and its buttons work', () =>
     assert.ok(b, `a ${label} button`);
     return b;
   };
-  for (const label of ['Create Box', 'Add to Box', 'Remove', 'Apply to Box', 'Select Members', 'Matte', 'Auto Keys',
-    'In Box On', 'In Box Off', 'Release', '?']) button(label);
+  for (const label of ['Create Box', 'Add to Box', 'Remove', 'Apply to Box', 'Select Layers', 'Matte', 'Auto Keys',
+    'Key On', 'Key Off', 'Release', '?']) button(label);
   const status = () => find((c) => c.type === 'statictext' && /In Box keyed|Nothing to key/.test(c.text));
   comp.select(title, sub);
   button('Create Box').onClick();
@@ -910,14 +910,14 @@ test('the ScriptUI panel builds, remembers settings and its buttons work', () =>
   near(box.effectValue('Follow Every Frame'), 1);
   assert.equal(status().text, 'In Box keyed from the animation of Title.', 'the note shows in the status line');
 
-  button('Select Members').onClick();
+  button('Select Layers').onClick();
   assert.deepEqual(selectedNames(comp), ['Subtitle', 'Title']);
   comp.select(sub);
   comp.time = 2;
-  button('In Box Off').onClick();
+  button('Key Off').onClick();
   assert.deepEqual(switchKeys(sub), [[0, 1], [2, 0]]);
   comp.time = 4;
-  button('In Box On').onClick();
+  button('Key On').onClick();
   assert.deepEqual(switchKeys(sub), [[0, 1], [2, 0], [4, 1]]);
   comp.time = 0;
   comp.select(box);

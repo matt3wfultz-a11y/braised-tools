@@ -13,7 +13,7 @@ const zlib = require('zlib');
 const acorn = require('acorn');
 const { JSDOM } = require('jsdom');
 const { createHost, Prop, SCRIPT_PATH } = require('./ae-mock');
-const { listNames, switchOf, keySwitch, oldScene } = require('./helpers');
+const { listNames, switchOf, keySwitch, oldScene, slide } = require('./helpers');
 const { stageExtension } = require('../scripts/build-zxp');
 
 const ROOT = path.join(__dirname, '..');
@@ -418,8 +418,7 @@ test('the Animation section sets Follow Every Frame, Grow From, When Empty, Morp
   assert.equal(p.$('#smart-animate, #ignore-hidden, [data-key="smartAnimate"], [data-key="ignoreHidden"]'), null, 'Smart Animate and Ignore Hidden are gone');
   assert.ok(!p.$('#follow-all').checked, 'Follow Every Frame starts off');
   assert.ok(p.$('.fx[data-twirl="g-animation"] #follow-all'), 'in the Animation section');
-  assert.equal(p.$('#follow-all').closest('.prop').querySelector('.hint').textContent,
-    'Track the layers every frame instead of where they come to rest');
+  assert.match(p.$('#follow-all').closest('label').title, /^Track the layers every frame instead of fitting them where they come to rest/);
   assert.equal(hot.textContent, '0.40', 'seconds, two decimals');
   assert.equal(p.$('#morph-ease').value, '4');
 
@@ -754,7 +753,7 @@ test('the Layers section lists the selected box\'s layers with their In Box swit
   assert.deepEqual(host.alerts, [], 'reading the state never alerts');
 });
 
-test('clicking a switch, or Enter / Space on it, flips it at the current time', async () => {
+test('clicking a switch, or Enter / Space on it, flips it (no keys: for the whole layer; keys: a key now)', async () => {
   const { host, comp, title, sub, p } = await layersPanel();
   comp.time = 2;
   const sw = () => p.row('Title').querySelector('.switch');
@@ -766,11 +765,12 @@ test('clicking a switch, or Enter / Space on it, flips it at the current time', 
   assert.equal(calls[0].padding, 32, 'merged into the panel settings');
   assert.equal(p.status().textContent, '');
   const s = switchOf(title);
-  assert.equal(s.numKeys, 2, 'keyed off here, holding on from the in point');
-  assert.equal(s.valueAtTime(1, false), 1);
-  assert.equal(s.valueAtTime(2, false), 0);
+  assert.equal(s.numKeys, 0, 'no keys: like the checkbox, for the whole layer');
+  assert.equal(s.valueAtTime(1, false), 0);
   assert.ok(p.stateCalls() > before, 'the list is refreshed');
-  assert.deepEqual(p.rows()[0], { name: 'Title', on: false, keyed: true, selected: false, locked: false });
+  assert.deepEqual(p.rows()[0], { name: 'Title', on: false, keyed: false, selected: false, locked: false });
+  keySwitch(title, [[0, 1], [1, 0]]);
+  await p.poll();
   assert.equal(switchOf(sub).numKeys, 0, 'other layers are untouched');
 
   // Keyboard users: Space and Enter flip it, and it keeps the focus.
@@ -1033,4 +1033,31 @@ test('Layers rows ask for Enter and Space only for keyboard users', async () => 
   name.focus();
   assert.deepEqual([...new Set(last())], [9], 'after a mouse click only Tab: Space previews in After Effects');
   name.blur();
+});
+
+test('the Layers list flags a layer that animates without In Box keys, dims one outside its life, and names a duplicate on no list', async () => {
+  const { host, comp, title, sub, box, p } = await layersPanel();
+  slide(title, [[0.5, 0, 100], [1, 0, 0]]);
+  sub.inPoint = 2;
+  comp.time = 1;
+  await p.poll();
+  assert.equal(p.note(), 'Title animates but its In Box switch has no keys, so the box follows every move. Click Auto Keys.');
+  assert.ok(p.row('Title').classList.contains('stale'));
+  assert.ok(p.row('Subtitle').classList.contains('away'), 'before its in point');
+  assert.ok(!p.row('Title').classList.contains('away'));
+  await p.click('[data-action="autokeys"]');
+  await p.poll();
+  assert.equal(p.note(), '');
+  assert.ok(!p.row('Title').classList.contains('stale'));
+  const copy = sub.duplicate();
+  copy.name = 'Subtitle 2';
+  comp.select(copy);
+  await p.poll();
+  assert.equal(p.note(), 'Subtitle 2 has an In Box switch but isn’t in a box (a duplicate?). Select it with the box and click Add to Box.');
+  comp.select(box, copy);
+  await p.click('[data-action="add"]');
+  await p.poll();
+  assert.equal(p.note(), '');
+  assert.deepEqual(listNames(box), ['Title', 'Subtitle', 'Subtitle 2']);
+  assert.deepEqual(host.alerts, []);
 });

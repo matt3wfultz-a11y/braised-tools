@@ -1446,3 +1446,51 @@ test('Auto Keys after the box was made at 0:00, before the entrances: the same k
     near(rect(box, 0.2).w, 0, 'nothing before it comes in');
   }
 });
+
+// From an adversarial review: switch keys that overlap other morphs.
+test('switch flips overlapping other morphs: no early pop, no landed layer cut, no overshoot', () => {
+  const abc = (o) => {
+    const host = createHost();
+    const { comp, L } = textComp(host, [['A', 200, 300, 700, 60], ['B', 200, 380, 300, 40], ['C', 200, 460, 500, 40]]);
+    const box = create(host, comp, [L.A, L.B, L.C], Object.assign({ padding: 0, anchor: 1, morphTime: 0.5, morphEase: 1 }, o));
+    return { box, A: L.A, B: L.B, C: L.C };
+  };
+  // Switched on at 2, jumping home on a hold key at 2.3: nothing before it can count.
+  let s = abc({ morphTime: 0.8 });
+  keySwitch(s.C, [[0, 0]]);
+  slide(s.B, [[0, 600, 0, 'hold'], [2.3, 0, 0]]);
+  keySwitch(s.B, [[0, 0], [2, 1]]);
+  near(jumps(s.box, 0, 4), 0, 'no pop at 1.5');
+  near(s.box.boxCompBounds(1.4).r, 900, 'A only before it gets ready');
+  // A layer that has landed stays in while its own switch blinks.
+  s = abc({ morphTime: 0.8 });
+  slide(s.C, [[1, 0, 600, smooth], [3, 0, 0]]);
+  keySwitch(s.C, [[0, 0], [1, 1]]);
+  keySwitch(s.B, [[0, 0], [1.1, 1], [2, 0], [2.0334, 1]]);
+  for (let f = 37; f <= 60; f++) near(cut(s.box, s.B, f / 30), 0, `B inside at frame ${f}`);
+  // A text swap while another layer slides in: the box never goes past both.
+  const host = createHost();
+  const { comp, L } = textComp(host, [['A', 200, 300, 500, 60], ['X', 200, 380, 800, 40], ['Y', 200, 380, 750, 40], ['C', 200, 460, 400, 40]], 6);
+  const box = create(host, comp, [L.A, L.X, L.Y, L.C], { padding: 0, anchor: 1, morphTime: 0.5, morphEase: 1 });
+  slide(L.C, [[1.5, 0, 600, smooth], [3, 0, 0]]);
+  keySwitch(L.C, [[0, 0], [1.5, 1]]);
+  keySwitch(L.X, [[0, 1], [2.1, 0]]);
+  keySwitch(L.Y, [[0, 0], [2.2, 1]]);
+  for (let f = 50; f <= 100; f++) assert.ok(box.boxCompBounds(f / 30).r <= 1000.5, `no overshoot at frame ${f}`);
+  near(box.boxCompBounds(4).r, 950, 'Y at the end');
+});
+
+test('Freeze with no keys and When Empty: Collapse holds the last shape that had layers in it', () => {
+  const host = createHost();
+  const { comp, title, sub } = scene(host);
+  slide(title, [[0.5, -600, 0, smooth], [1, 0, 0], [4, 0, 0, smooth], [4.5, 600, 0]]);
+  slide(sub, [[0.7, -600, 0, smooth], [1.2, 0, 0], [4.1, 0, 0, smooth], [4.6, 600, 0]]);
+  comp.time = 2;
+  const box = create(host, comp, [title, sub], { padding: 20, anchor: 1, whenEmpty: 2 });
+  near(rect(box, 9).w, 0, 'collapsed at the end');
+  box.setEffect('Freeze', 1);
+  for (const t of [0, 2, 5, 9]) {
+    const b = box.boxCompBounds(t);
+    near([b.l, b.t, b.r, b.b], [180, 230, 620, 406], `held at ${t}`);
+  }
+});

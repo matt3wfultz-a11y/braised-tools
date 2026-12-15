@@ -502,6 +502,25 @@ body.pointer .layer .pick:focus { text-decoration: none; }
 .layer.selected .pick { font-weight: 600; }
 .layer button:disabled { cursor: default; }
 .layer.locked > * { opacity: 0.5; }
+/* Outside its in and out points at the playhead */
+.layer.away > .pick { color: var(--muted); }
+/* Animated, but the switch has no keys: Auto Keys would help */
+.layer.stale > .key::before {
+  content: "!";
+  position: absolute;
+  left: 5px;
+  top: 1px;
+  font-weight: 700;
+  color: var(--hot);
+}
+
+/* ── Settings header ───────────────────────────────────────────────── */
+.group-title {
+  margin: 16px 8px 4px;
+  font-size: inherit;
+  font-weight: 600;
+  color: var(--muted);
+}
 
 .help { margin: 8px 8px 0; color: var(--muted); }
 .help summary { cursor: pointer; color: var(--text); }
